@@ -1,15 +1,16 @@
 #!/bin/bash
 # One repeatable speed test: my test world, the same walk, the same length of measuring.
-#   PHONE=<udid> APP_ID=<id> [WORLD=crowd|normal] [WALK=ms] [SECS=60] [COOL=180] bench.sh name High|Low ["sg.X=1 r.Y=0"]
+#   PHONE=<udid> APP_ID=<id> [GAME=<id>] [WORLD=crowd|normal] [WALK=ms] [SECS=60] [COOL=180] bench.sh name High|Low ["sg.X=1 r.Y=0"]
 # WORLD puts build/save/<WORLD>.sav in as the world's rules (aot/save/setopt.py makes them). Adds a line to docs/bench.tsv.
-set -u; : ${WORLD:=normal}; cd "$(dirname "$0")/../.."; N=$1; O=build/pg-dl/look; W=E29820EA411869AEBE6ECFACF901C461
+set -u; : ${WORLD:=normal}; cd "$(dirname "$0")/../.."; N=$1; O=build/pg-dl/look
+source aot/game.sh.inc || exit 1; W=$TEST_WORLD      # the test world's folder name: games/<id>/test.env
 lim(){ perl -e 'alarm shift; exec @ARGV' "$@"; }
 # The game saves where the character stands, so a walk would move the start of every later test: put the same saved spot back first.
 #   build/save/start holds it (Level, LevelMeta and the player file of my own test world); START=0 leaves the world as it is,
 #   SPOT=near|far starts from build/save/near or far instead (made with aot/save/spot.py).
 lim 30 xcrun devicectl device process launch --terminate-existing --device $PHONE $APP_ID trim >/dev/null 2>&1; sleep 2
 Q="ios-deploy --id $PHONE --no-wifi --bundle_id $APP_ID"
-D=$(lim 40 $Q --list=/Documents/prefix/drive_c/users/mobile/AppData/Local/Pal/Saved/SaveGames 2>/dev/null | grep "$W/WorldOption.sav\|$W/Level.sav" | grep -v /backup/ | head -1); D=${D%/*}
+D=$(lim 40 $Q --list=/Documents/prefix/drive_c/users/mobile/$SAVEGAME_DIR 2>/dev/null | grep "$W/WorldOption.sav\|$W/Level.sav" | grep -v /backup/ | head -1); D=${D%/*}
 [ "$D" ] || { echo "$N: test world not found"; exit 1; }
 put(){ # local file, name in the world; checked by reading it back
   local T; lim 30 $Q --upload "$1" --to "${D#/}/$2" >/dev/null 2>&1; T=$(mktemp -d); lim 30 $Q --download="$D/$2" --to $T >/dev/null 2>&1; cmp -s "$1" "$T$D/$2"

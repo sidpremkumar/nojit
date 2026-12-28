@@ -41,7 +41,8 @@ fi
 $CC -c "$M/PrefixExtractor.c" -o "$O/obj/prefix.o"
 $CC -c "$O/dll/blobs.S" -o "$O/obj/blobs.o"
 FW=""; for f in Foundation UIKit Security CoreFoundation Network SystemConfiguration AudioToolbox AVFoundation CoreAudio CoreMIDI Metal QuartzCore CoreGraphics VideoToolbox CoreMedia CoreVideo IOSurface CoreText GameController IOKit OpenGLES ImageIO CoreHaptics MetalFX MetalPerformanceShaders; do FW="$FW -framework $f"; done
-xcrun -sdk iphoneos clang++ -target arm64-apple-ios18.0 -std=gnu++20 -fobjc-arc -O2 -I"$M" -I"$O/dll" \
+source $ROOT/aot/game.sh.inc; game_config_h "$O/GameConfig.generated.h"   # gfx_app.mm takes the game's names from it (games/$GAME/game.env)
+xcrun -sdk iphoneos clang++ -target arm64-apple-ios18.0 -std=gnu++20 -fobjc-arc -O2 -I"$M" -I"$O/dll" -I"$O" \
   gfx_app.mm "$O"/obj/*.o $V/app/libdxmt_unix.a $LLVM_LIBS -Wl,-force_load,"$O/libntdll_unix.a" -Wl,-force_load,"$M/libwineserver.a" \
   $M/libgnutls.a $M/libnettle.a $M/libhogweed.a $M/libgmp.a -lresolv -liconv -lz -lsqlite3 $FW -o "$APP/AotTest"
 mkdir -p "$APP/aarch64-windows"; # Only the DLLs that have signed code: nothing else could run.

@@ -34,7 +34,7 @@ def scan(job):
     return os.path.basename(path), len(begins), out
 
 if __name__ == '__main__':
-    slots = json.load(open(here + '/x64slots.json'))
+    slots = json.load(open(os.environ.get('SLOTS_FILE') or os.path.join(here, '..', 'games', os.environ.get('GAME', 'palworld'), 'x64slots.json')))      # the game's slot table
     files = {f.lower(): os.path.join(d, f) for d, _, fs in os.walk(sys.argv[1]) for f in fs if f.lower() in slots and 'swiftshader' not in d}
     jobs = [(sys.argv[2], 0x140000000)] + [(f, slots[n][0]) for n, f in files.items()]; have, to, want = set(), set(), set()
     with multiprocessing.Pool(4) as pool:

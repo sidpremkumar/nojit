@@ -1,13 +1,14 @@
 #!/bin/bash
 # Builds and signs the full x64 app: Windows' graphics libraries, Madeira's emulator and
 # translated code recorded on earlier runs, into build/pg/PcApp.app. No JIT needed.
+#   GAME=id       the game's folder under games/ (default palworld): names, paths and build folders come from its game.env
 #   SIM=1         build for the iOS Simulator instead, into build/sim/PcApp.app
 #   EXE=path      the x64 program to run (default: aot/wine/scene.c, which only clears the screen unless run with ARGS=tri)
 #   STARTS=file   its starting points, if already known
 #   EXTRA="a.dll" libraries it loads by name while running
 set -eu
-cd "$(dirname "$0")"; ROOT=$(cd ../.. && pwd); O=$ROOT/build/pg; SDK=iphoneos; TGT=arm64-apple-ios18.0
-[ -z "${SIM:-}" ] || { O=$ROOT/build/sim; SDK=iphonesimulator; TGT=arm64-apple-ios18.0-simulator; }
+cd "$(dirname "$0")"; ROOT=$(cd ../.. && pwd); source $ROOT/aot/game.sh.inc; O=$ROOT/$GAME_BUILD; SDK=iphoneos; TGT=arm64-apple-ios18.0
+[ -z "${SIM:-}" ] || { O=$ROOT/$GAME_BUILD_SIM; SDK=iphonesimulator; TGT=arm64-apple-ios18.0-simulator; }
 APP=$O/PcApp.app
 # A library built for the phone, marked for the simulator when building for that.
 lib() { if [ -z "${SIM:-}" ]; then echo "$1"; else
@@ -45,6 +46,7 @@ touch "$O/dyn.bin"       # the emulator's generated page, recorded on an earlier
 printf '.section __TEXT,__dyncode,regular,pure_instructions\n.p2align 14\n.globl _dyn_text, _dyn_end\n_dyn_text:\n.incbin "%s"\n_dyn_end:\n.section __DATA,__const\n.p2align 3\n.globl _want_start, _want_end\n_want_start:\n.incbin "%s"\n_want_end:\n' "$O/dyn.bin" "$O/want.bin" > "$O/dyn.S"
 $CC -c "$O/dyn.S" -o "$O/obj/dyn.o"
 sed "s/aarch64-windows/arm64ec-windows/g" gfx_app.mm > "$O/app.mm"
+game_config_h "$O/GameConfig.generated.h"     # the game's names and paths for it, from games/$GAME/game.env
 # Madeira's Steam sign-in sheet (Swift)
 SW=$M/SwiftSteam
 GATE=$ROOT/build/steam/gate${SIM:+-sim}.o
@@ -131,15 +133,15 @@ cp "$O/pe/apisetschema.dll" "$APP/arm64ec-windows/"   # data only, no code
 cp -R "$M/nls" "$APP/nls"; cp "$M/prefix-template.tar.gz" "$APP/"
 cp "$V/app/Madeira/cacert.pem" "$APP/"   # the trusted roots: iOS does not let an app list its own
 [ -n "${ONPHONE:-}" ] || cp "$EXE" "$APP/scene.exe"   # ONPHONE=1: the program is already on the phone (start it with ARGS)
-bash "$MENU/art.sh"; cp "$ROOT"/build/official/app/* "$APP/"
+bash "$MENU/art.sh"; cp "$ROOT/$GAME_ART"/app/* "$APP/"
 cat > "$APP/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>AotTest</string>
 <key>CFBundleIdentifier</key><string>$BID</string>
-<key>CFBundleName</key><string>Palworld</string>
-<key>CFBundleDisplayName</key><string>Palworld</string>
+<key>CFBundleName</key><string>$GAME_NAME</string>
+<key>CFBundleDisplayName</key><string>$GAME_NAME</string>
 <key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>Icon</string></array></dict></dict>
 <key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>Icon</string><string>IconPad</string></array></dict></dict>
 <key>CFBundlePackageType</key><string>APPL</string>

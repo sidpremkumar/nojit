@@ -1,4 +1,6 @@
 // The menu's choices, and how they reach the game: some live in its settings files, some are set while it runs.
+// Game-specific: this list is Palworld's (an Unreal Engine game: its switches, its two settings files, its own section in them).
+// The folder and the picture size come from games/<id>/game.env; the choices themselves need rewriting for another game.
 import SwiftUI
 
 @MainActor final class GameSettings: ObservableObject {
@@ -38,13 +40,13 @@ import SwiftUI
             "r.LightShaftQuality=0", "r.DepthOfFieldQuality=0", "r.BloomQuality=\(glow ? 1 : 0)", "foliage.LODDistanceScale=\([0.5, 0.75, 1.0][min(plants, 2)])", "r.DistanceFieldAO=0", "r.HeightFieldShadowing=0"]
             + (palRate > 0 ? ["pal.CustomURO.UpdateRate=\(palRate)", "pal.CustomURO.EvaluationRate=\(palRate)", "p.ClothPhysics=0", "p.RigidBodyNode=0"] : [])).joined(separator: ","), 1)
         setenv("MADEIRA_FRAMEGEN", smooth ? "1" : "0", 1)
-        let folder = prefix.appendingPathComponent("drive_c/users/mobile/AppData/Local/Pal/Saved/Config/Windows", isDirectory: true)
+        let folder = prefix.appendingPathComponent("drive_c/users/mobile/" + GameConfig.configFolder, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let groups = [("ResolutionQuality", sharpness), ("ViewDistanceQuality", distance), ("ShadowQuality", shadows), ("FoliageQuality", plants), ("EffectsQuality", effects)]
         let user = folder.appendingPathComponent("GameUserSettings.ini"), engine = folder.appendingPathComponent("Engine.ini")
         var a = try Ini(user), b = try Ini(engine)
         // First start: without these the game tests the "PC" and picks settings that do not fit in a phone's memory.
-        for (k, v) in [("bUseVSync", "False"), ("ResolutionSizeX", "960"), ("ResolutionSizeY", "540"), ("LastUserConfirmedResolutionSizeX", "960"), ("LastUserConfirmedResolutionSizeY", "540"), ("FullscreenMode", "1"), ("Version", "5")] { a.set(k, v, in: "/Script/Engine.GameUserSettings", onlyIfMissing: true) }
+        for (k, v) in [("bUseVSync", "False"), ("ResolutionSizeX", "\(GameConfig.screenW)"), ("ResolutionSizeY", "\(GameConfig.screenH)"), ("LastUserConfirmedResolutionSizeX", "\(GameConfig.screenW)"), ("LastUserConfirmedResolutionSizeY", "\(GameConfig.screenH)"), ("FullscreenMode", "1"), ("Version", "5")] { a.set(k, v, in: "/Script/Engine.GameUserSettings", onlyIfMissing: true) }
         for (k, v) in [("GraphicsLevel", "Low"), ("bRunedBenchMark", "True"), ("bHasAppliedUserSetting", "True"), ("AntiAliasingType", "AAM_TemporalAA")] { a.set(k, v, in: "/Script/Pal.PalGameLocalSettings", onlyIfMissing: true) }
         for k in ["AntiAliasingQuality", "GlobalIlluminationQuality", "ReflectionQuality", "PostProcessQuality", "TextureQuality", "ShadingQuality"] { a.set("sg." + k, "0", in: "ScalabilityGroups", onlyIfMissing: true) }
         for (k, v) in groups { a.set("sg." + k, "\(v)", in: "ScalabilityGroups") }

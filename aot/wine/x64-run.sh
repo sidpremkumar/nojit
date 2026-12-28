@@ -13,7 +13,7 @@ DEVICE_UDID=${PHONE:-$DEVICE_UDID}
 ID=${APP_ID:-${TEST_APP_ID:-com.example.aottest}}; O=${O:-build/ec}
 # SIM=1: the iOS Simulator instead of the phone. SIMID picks the device.
 SIMID=${SIMID:-booted}
-[ -z "${SIM:-}" ] || O=build/sim
+[ -z "${SIM:-}" ] || O=${GAME_BUILD_SIM:-build/sim}     # game.sh names the game's own folder
 SLOW=; if [ -n "${PHONE:-}" ] && [ -z "${SIM:-}" ]; then
   perl -e 'alarm shift; exec @ARGV' 20 ios-deploy -c --no-wifi -t 6 2>/dev/null | grep -q "Found $PHONE" || SLOW=1
 fi

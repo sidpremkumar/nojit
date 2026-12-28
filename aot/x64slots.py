@@ -2,14 +2,16 @@
 """Give every x64 library of a program a fixed address, so its translated code can be signed.
 
 usage: x64slots.py folder out.h     (folder: searched with everything below it)
-Slots are handed out by name and never change once given (aot/x64slots.json)."""
+Slots are handed out by name and never change once given. They are kept in the game's folder:
+SLOTS_FILE, as aot/game.sh.inc sets it, or games/$GAME/x64slots.json (GAME defaults to palworld).
+SLOTS_SKIP="a.dll b.dll": more libraries to leave out."""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pe import PE
 
 START, END, STEP = 0x7130000000, 0x7150000000, 0x10000   # free on the phone, above the emulator's own area
-SKIP = {'libcef.dll', 'd3dcompiler_47.dll', 'd3d12core.dll'}   # too big, or Wine has its own
-saved = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'x64slots.json')
+SKIP = {'libcef.dll', 'd3dcompiler_47.dll', 'd3d12core.dll'} | set(os.environ.get('SLOTS_SKIP', '').lower().split())   # too big, or Wine has its own
+saved = os.environ.get('SLOTS_FILE') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'games', os.environ.get('GAME', 'palworld'), 'x64slots.json')
 slots = json.load(open(saved)) if os.path.exists(saved) else {}
 sizes = {}
 for r, _, fs in os.walk(sys.argv[1]):

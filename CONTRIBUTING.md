@@ -7,8 +7,10 @@ half way, both are worth sharing. A write-up of what stopped you helps the next 
 
 1. Read [docs/adding-a-game.md](docs/adding-a-game.md). It maps the method to the scripts.
 2. Open an issue to say which game you are trying, or go straight to a pull request.
-3. In the pull request, add `games/<name>.md` (copy the shape of
-   [games/palworld.md](games/palworld.md)) and a row in [games/README.md](games/README.md).
+3. In the pull request, add the game's folder `games/<id>/` (copy [games/_template](games/_template/);
+   [games/palworld](games/palworld/README.md) is a filled-in one) and a row in
+   [games/README.md](games/README.md). The folder holds `game.env`, which the build reads, and
+   `README.md`, the game's page.
 4. Include the code changes the game needed, if any. Tool fixes that help every game are
    very welcome on their own.
 

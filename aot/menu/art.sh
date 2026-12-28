@@ -1,10 +1,10 @@
 #!/bin/bash
-# Palworld's official art from Steam's store files (Pocketpair's; for personal use, never in this repo). Goes to build/official/app.
-set -eu; cd "$(dirname "$0")/../.."; O=build/official; mkdir -p $O/app; [ -z "${1:-}" ] && [ -f $O/app/Icon@3x.png ] && exit 0
-B=https://cdn.cloudflare.steamstatic.com/steam/apps/1623730
+# The game's official art from Steam's store files (its publisher's; for personal use, never in this repo). Goes to $GAME_ART/app (Palworld: build/official/app).
+set -eu; cd "$(dirname "$0")/../.."; source aot/game.sh.inc; O=$GAME_ART; mkdir -p $O/app; [ -z "${1:-}" ] && [ -f $O/app/Icon@3x.png ] && exit 0
+B=https://cdn.cloudflare.steamstatic.com/steam/apps/$STEAM_APP_ID
 for f in library_hero_2x.jpg logo_2x.png; do [ -f $O/$f ] || curl -sfL -m 60 -o $O/$f $B/$f; done
 # the icon: the game's own, from its program file
-G="local/madeira-data/Documents/wine/drive_c/Program Files (x86)/Steam/steamapps/common/Palworld/Palworld.exe"
+G="local/madeira-data/Documents/wine/drive_c/$GAME_ICON_REL"
 python3 aot/menu/exeicon.py "$G" $O/exe-icon.png > /dev/null
 python3 - $O <<'E'
 import sys; from PIL import Image; o=sys.argv[1]

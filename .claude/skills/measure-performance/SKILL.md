@@ -47,9 +47,11 @@ memory MB, "slowed by iOS" (how often the log said iOS kept the fast cores back)
 If the game stopped, it prints "the game stopped" and gives **no number** (exit 4).
 Never substitute a number from a picture or a partial log.
 
-`bench.sh` and `look.sh` are written for Palworld and one test world: they use a fixed
-world id, pixel positions, and helpers under `build/pg-dl/` that are not in the
-repository. For another game, write the equivalents first and keep the same discipline:
+`bench.sh` and `look.sh` take `GAME=<id>` (default: Palworld). The test world's name and
+the screen detection come from `games/<id>/test.env` and `games/<id>/screen.py`; the
+world's file names, the settings files and one picture check are still Palworld's, and
+both scripts use helpers under `build/pg-dl/` that are not in the repository. For another
+game, write the equivalents first and keep the same discipline:
 same start, cool phone, fixed length, game closed afterwards.
 
 `aot/ios/look.sh name High "r.X=0"` loads the world with given settings and takes a
@@ -109,4 +111,4 @@ Write results as a table with a conditions column. Example:
 |---|---|---|
 | Quiet spot | 42.7 real fps | iPhone 16 Pro Max, Low, rested, normal world, one run |
 
-Then add them to `games/<name>.md`. Include the runs that showed nothing.
+Then add them to `games/<id>/README.md`. Include the runs that showed nothing.

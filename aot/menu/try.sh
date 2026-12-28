@@ -1,7 +1,7 @@
 #!/bin/bash
 # The menu alone in the simulator, in seconds (no game): try.sh [device]. Uses the test app's own data, so a sign-in there counts.
-set -eu; cd "$(dirname "$0")/../.."; D=${1:-}; O=build/menu; A=$O/Menu.app; M=$PWD/vendor/madeira-src/app/Madeira MENU=$PWD/aot/menu; source aot/menu/files.sh
-mkdir -p $A; bash aot/menu/art.sh; cp build/official/app/* $A/; cat > $O/main.swift <<'S'
+set -eu; cd "$(dirname "$0")/../.."; D=${1:-}; O=build/menu; A=$O/Menu.app; M=$PWD/vendor/madeira-src/app/Madeira MENU=$PWD/aot/menu; source aot/menu/files.sh      # GAME=<id>: another game's name and art
+mkdir -p $A; bash aot/menu/art.sh; cp $GAME_ART/app/* $A/; cat > $O/main.swift <<'S'
 import UIKit
 @_cdecl("winios_gamepad_set_state") func pad(_ i: Int32, _ s: UnsafeRawPointer?) { if let s { let b = s.load(as: PadState.self); if b != old { old = b; NSLog("PAD %04x lt %d rt %d L %d %d R %d %d", b.buttons, b.lt, b.rt, b.lx, b.ly, b.rx, b.ry) } } }
 nonisolated(unsafe) var old = PadState()
@@ -22,7 +22,7 @@ S
 source local.env; BID=${TEST_APP_ID:-com.example.aottest}; printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>application-identifier</key><string>%s.%s</string></dict></plist>\n' "$TEAM_ID" "$BID" > $O/ident.plist   # the Keychain wants to know who asks
 xcrun -sdk iphonesimulator swiftc -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker $O/ident.plist -target arm64-apple-ios18.0-simulator -Onone -D MENU_TRY -module-name Menu "${SWIFT_FILES[@]}" $O/main.swift -o $A/AotTest
 cat > $A/Info.plist <<S
-<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>AotTest</string><key>CFBundleIdentifier</key><string>$BID</string><key>CFBundleName</key><string>Palworld</string><key>CFBundleDisplayName</key><string>Palworld</string>
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>AotTest</string><key>CFBundleIdentifier</key><string>$BID</string><key>CFBundleName</key><string>$GAME_NAME</string><key>CFBundleDisplayName</key><string>$GAME_NAME</string>
 <key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>0.2</string><key>CFBundleVersion</key><string>1</string><key>MinimumOSVersion</key><string>18.0</string><key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array><key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>Icon</string></array></dict></dict><key>UILaunchScreen</key><dict/>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict></dict></plist>
 S

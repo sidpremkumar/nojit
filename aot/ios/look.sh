@@ -1,9 +1,10 @@
 #!/bin/bash
 # Load the first world at one spot with given graphics settings; report speed and how black the view through the arch is.
-#   PHONE=<udid> APP_ID=<id> look.sh name High|Low ["sg.EffectsQuality=0 r.VolumetricFog=0 ..."]
+#   PHONE=<udid> APP_ID=<id> [GAME=<id>] look.sh name High|Low ["sg.EffectsQuality=0 r.VolumetricFog=0 ..."]
 # sg.* and gus.Name=value go to GameUserSettings.ini, the rest to Engine.ini (the game overrides some of those: smoothing is gus.AntiAliasingType). Starts from the copies in build/pg-dl/cfg. Results: build/pg-dl/look/
 set -u; cd "$(dirname "$0")/../.."; N=$1 LV=$2 SET="${3:-}"; C=build/pg-dl/cfg; O=build/pg-dl/look; mkdir -p $O
-W=Documents/prefix/drive_c/users/mobile/AppData/Local/Pal/Saved/Config/Windows
+source aot/game.sh.inc || exit 1      # the settings folder and the "is the world showing" check are the game's (games/<id>/)
+W=Documents/prefix/drive_c/users/mobile/$CONFIG_DIR
 lim(){ perl -e 'alarm shift; exec @ARGV' "$@"; }
 python3 - "$C" "$LV" "$SET" "$O/$N" <<'P'
 import sys,re
@@ -30,17 +31,15 @@ for x in gus:GameUserSettings.ini eng:Engine.ini; do f=${x#*:}
   cmp -s $O/$N.${x%%:*} $T/$W/$f || { echo "$N: $f did not arrive"; exit 1; }
 done
 lim 170 bash build/pg-dl/go.sh noinstall > $O/$N.play 2>&1 || { echo "$N: did not reach the world: $(tail -1 $O/$N.play)"; exit 1; }
-# the world counts as showing once the green health bar is there and the middle is no longer dark (it fades in); then let it settle and fill the speed average
+# wait until the world is showing (games/<id>/screen.py inworld; Palworld: the green health bar is there and the middle is no longer dark); then let it settle and fill the speed average
 for i in $(seq 1 24); do sleep 3; bash aot/ios/tap.sh - - $O/$N.w.png
-  python3 -c "
-import sys; from PIL import Image, ImageStat
-p=Image.open('$O/$N.w.png').convert('RGB'); h=sum(1 for q in p.crop((30,835,240,900)).getdata() if q[1]>150 and q[0]<130 and q[2]<150); i=p.convert('L').crop((300,350,1000,800)); sys.exit(0 if h>150 and ImageStat.Stat(i).mean[0]>25 else 1)" 2>/dev/null && ok=1 && break; done
+  python3 "$GAME_FOLDER/screen.py" inworld $O/$N.w.png 2>/dev/null && ok=1 && break; done
 [ "${ok:-}" ] || { echo "$N: the world never showed"; exit 1; }
 sleep 20; bash build/pg-dl/follow.sh 1 0 > /dev/null 2>&1; cp build/pg-dl/nowc.png $O/$N.png; cp build/pg-dl/u/Documents/wine-log.txt $O/$N.log
 python3 - $O/$N "$SET" "$LV" <<'P'
 import sys,re
 from PIL import Image
-o,s,lv=sys.argv[1:]; i=Image.open(o+'.png').convert('L').crop((750,130,836,420)); p=list(i.tobytes())
+o,s,lv=sys.argv[1:]; i=Image.open(o+'.png').convert('L').crop((750,130,836,420)); p=list(i.tobytes())      # game-specific: the arch at Palworld's test spot
 g=[float(x) for x in re.findall(rb'PRESENT_GAP\] #\d+ gap_avg=([\d.]+)ms',open(o+'.log','rb').read())][-3:]
 print('%s: %s %s | arch black %d%% | %.1f fps'%(o.split('/')[-1],lv,s or '(as is)',100*sum(v<10 for v in p)/len(p),1000*len(g)/sum(g)))
 P

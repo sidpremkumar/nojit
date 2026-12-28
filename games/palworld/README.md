@@ -1,7 +1,7 @@
 # Palworld
 
 Status: **playable in single player**, from launch into the world, as signed code with no
-JIT, VPN or debugger. Numbers are from [docs/how-we-did-it.md](../docs/how-we-did-it.md)
+JIT, VPN or debugger. Numbers are from [docs/how-we-did-it.md](../../docs/how-we-did-it.md)
 (written 28 December 2026) and `docs/bench.tsv`.
 
 | | |
@@ -89,3 +89,16 @@ The full tables are in the write-up, sections 4 and 6.
   server. The app answers Discord's addresses as if offline.
 - Developer commands (`SpawnMonster`, `BuildDebugBaseCamp`) are empty in the released game.
   Test worlds were made by changing a throwaway world's save with `aot/save/`.
+
+## In this folder
+
+- [`game.env`](game.env): what the build scripts read for this game (Steam id, program path,
+  `-nocef`, the Windows libraries it needs by name, default settings). Palworld is the default:
+  `bash aot/ios/game.sh` and `GAME=palworld bash aot/ios/game.sh` are the same.
+- [`test.env`](test.env) and [`screen.py`](screen.py): the test world's name, and how the test
+  robot tells the title screen, news, world list and world apart.
+- `x64slots.json`: the fixed addresses of the game's own libraries, for one build of the game.
+
+Still in shared code rather than here: the graphics choices in the app's menu
+(`aot/menu/GameSettings.swift`), the touch controls (`aot/menu/Controls.swift`) and the
+save tools (`aot/save/`).

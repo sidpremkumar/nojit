@@ -1,8 +1,8 @@
 #!/bin/bash
 # Play the test world until it needs no code that isn't translated yet: play, collect what was missing, rebuild, install, again.
-#   PHONE=<udid> APP_ID=<id> [ROUNDS=12] [bench.sh settings: WORLD WALK SECS] world-loop.sh name High|Low
+#   PHONE=<udid> APP_ID=<id> [GAME=<id>] [ROUNDS=12] [bench.sh settings: WORLD WALK SECS] world-loop.sh name High|Low
 # exit 0: a whole run without stopping; 1: a step failed; 3: the same stop twice with nothing new; 4: out of rounds
-set -u; cd "$(dirname "$0")/../.."; O=build/pg; export PHONE APP_ID; prev=""
+set -u; cd "$(dirname "$0")/../.."; source aot/game.sh.inc || exit 1; O=$GAME_BUILD; export PHONE APP_ID; prev=""
 lim(){ perl -e 'alarm shift; exec @ARGV' "$@"; }
 for r in $(seq 1 ${ROUNDS:-12}); do
   echo "== round $r $(date +%T)"; bash aot/ios/bench.sh "$@"; e=$?
@@ -15,5 +15,5 @@ for r in $(seq 1 ${ROUNDS:-12}); do
   [ $e = 0 ] && { echo "whole run finished"; exit 0; }
   n=$(echo "$out" | sed -n 's/.*recorded \([0-9]*\) new block.*/\1/p'); [ "${n:-0}" = 0 ] && [ "$prev" = 0 ] && exit 3; prev=${n:-0}
   BUILD_ONLY=1 RECORD_MB=600 lim 900 bash aot/ios/game.sh > build/pg-build-old.log 2>&1 || { echo "build failed"; exit 1; }
-  lim 700 ios-deploy --id $PHONE --no-wifi --app_deltas build/pg/deltas-$PHONE --bundle build/pg/PcApp.app > build/pg-dl/i6.log 2>&1 || { echo "install failed"; exit 1; }
+  lim 700 ios-deploy --id $PHONE --no-wifi --app_deltas $O/deltas-$PHONE --bundle $O/PcApp.app > build/pg-dl/i6.log 2>&1 || { echo "install failed"; exit 1; }
 done; exit 4

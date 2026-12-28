@@ -10,7 +10,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 from pe import PE
 objdump = glob.glob(here + '/../vendor/madeira-src/toolchains/llvm-mingw-*-universal/bin/llvm-objdump')[0]
-slots = json.load(open(here + '/x64slots.json'))
+slots = json.load(open(os.environ.get('SLOTS_FILE') or os.path.join(here, '..', 'games', os.environ.get('GAME', 'palworld'), 'x64slots.json')))      # the game's slot table
 files = {f.lower(): os.path.join(d, f) for d, _, fs in os.walk(sys.argv[1])
          for f in fs if f.lower() in slots and 'swiftshader' not in d}
 loaded = {n: PE(f) for n, f in files.items()}

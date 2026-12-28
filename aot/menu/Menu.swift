@@ -5,10 +5,10 @@ import UIKit
 enum Game {
     static let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static let drive = docs.appendingPathComponent("prefix/drive_c", isDirectory: true)
-    static var there: Bool { demo || FileManager.default.fileExists(atPath: drive.appendingPathComponent("Program Files (x86)/Steam/steamapps/common/Palworld/Pal/Binaries/Win64/Palworld-Win64-Shipping.exe").path) }
+    static var there: Bool { demo || FileManager.default.fileExists(atPath: drive.appendingPathComponent(GameConfig.exePath).path) }
 }
 
-/// What gfx_app.mm uses.
+/// What gfx_app.mm uses. (The class keeps its first name, PalMenu, for every game: gfx_app.mm and the tests call it by that.)
 @objc(PalMenu) @MainActor final class PalMenu: NSObject {
     private static var shown: UIViewController?
     private static weak var host: UIViewController?
@@ -28,7 +28,7 @@ enum Game {
     }
     @objc static func failed(_ why: String) { state.problem = why; state.starting = true; if shown == nil, let host { put(on: host) } }
     /// The game has closed: send the new saves now, while the app is still open.
-    @objc static func ended() { failed("Palworld closed."); let c = CloudSaves.shared; c.wake(); if !c.firstTime { Task { await c.sync() } } }
+    @objc static func ended() { failed("\(GameConfig.name) closed."); let c = CloudSaves.shared; c.wake(); if !c.firstTime { Task { await c.sync() } } }
     /// For tests with nobody at the phone: holds controller buttons as a finger would.
     @objc static func hold(_ buttons: UInt16) { PadHub.shared.touch.buttons = buttons }
     /// Where the game's 16:9 picture goes: as large as fits; at the top when the phone is held upright, so the controls are under it.
@@ -129,7 +129,7 @@ struct MenuView: View {
     private var steps: some View {
         VStack(alignment: .leading, spacing: 14) {
             step(1, "Sign in to Steam", signedIn ? name : nil, done: signedIn, now: !signedIn)
-            step(2, "Palworld", Game.there ? nil : "Not on this phone", done: Game.there, now: signedIn)
+            step(2, GameConfig.name, Game.there ? nil : "Not on this phone", done: Game.there, now: signedIn)
             step(3, "Steam Cloud", nil, done: false, now: false)
             if !signedIn { Button { signIn = true } label: { Text("Sign in with Steam") }.buttonStyle(Big()).padding(.top, 2) }
         }.foregroundStyle(.white).padding(18).frame(maxWidth: .infinity, alignment: .leading).panel(26)
@@ -195,6 +195,7 @@ private struct SettingsPage: View {
             pick("Resolution scale", $s.sharpness, [(50, "50%"), (60, "60%"), (70, "70%"), (85, "85%")])
             pick("Shadows", $s.shadows, levels); pick("Grass Details", $s.plants, levels); pick("View Distance", $s.distance, levels); pick("Effects Quality", $s.effects, levels)
             toggle("Frame Generation", $s.smooth); toggle("Bloom", $s.glow); toggle("Motion Blur", $s.blur)
+            // Game-specific: this one choice is Palworld's own switch (pal.CustomURO, see GameSettings.swift).
             pick("Pal animation", $s.palRate, [(0, "Full"), (3, "Balanced"), (4, "Fast")])
             head("Screen")
             toggle("Touch controls", $s.touch)

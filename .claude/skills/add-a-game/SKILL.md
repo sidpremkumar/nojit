@@ -1,6 +1,6 @@
 ---
 name: add-a-game
-description: Use when someone wants to get a new Windows game running on an iPhone with this repository (ahead-of-time translation, no JIT), or to continue a half-finished port. Drives docs/adding-a-game.md step by step and writes the game's page under games/.
+description: Use when someone wants to get a new Windows game running on an iPhone with this repository (ahead-of-time translation, no JIT), or to continue a half-finished port. Starts with cp -r games/_template games/<id>, drives docs/adding-a-game.md step by step with GAME=<id>, and writes the game's page in games/<id>/README.md.
 ---
 
 # Add a game
@@ -24,59 +24,75 @@ full method is in `docs/adding-a-game.md`; the story and numbers are in
 - Follow the `safe-device-testing` skill for every command that touches a phone or runs
   the Mac reference runner.
 - Build only through `aot/ios/game.sh`. Never run `aot/ios/pc-build.sh` directly.
+- Put `GAME=<id>` in front of every script once the game has its folder. Without it the
+  scripts build and test Palworld.
+- A game's values go into `games/<id>/game.env`, not into scripts or sources. If a script
+  still names one game, move the value into `game.env` (and `games/_template/game.env`,
+  with a comment) rather than editing it per game.
 
 ## Steps
 
 Work through these in order. After each, tell the user in a line or two what happened.
 
-1. **Check the setup.** Apple silicon Mac, Xcode, `local.env` filled in from
+1. **Give the game its folder.** `cp -r games/_template games/<id>` (`<id>`: short, lower
+   case). Fill in `games/<id>/game.env`: name, Steam app id, folder under `steamapps/common`,
+   program path. Every key is explained in the file; `games/palworld/game.env` is a
+   filled-in one. Leave what you do not know yet empty. Check it loads:
+   `GAME=<id> bash -c 'source aot/game.sh.inc && echo "$GAME_EXE_WIN"'`.
+
+2. **Check the setup.** Apple silicon Mac, Xcode, `local.env` filled in from
    `local.env.example`, Madeira source and built libraries in `vendor/madeira-src`, a
    signing profile with the two memory permissions (`scripts/provision.sh`), `ios-deploy`.
    The README's "Build and run" lists these, including the FreeType step.
 
-2. **Baseline with JIT.** The game must first run in stock Madeira
+3. **Baseline with JIT.** The game must first run in stock Madeira
    (`scripts/fetch.sh`, `resign.sh`, `verify.sh`, `install.sh`; manual steps in
    `docs/handoff.md`). Record how far it gets, fps, memory, heat. If it does not reach its
    menu with JIT, stop here and report: this route will not fix that.
 
-3. **List what is game-specific.** `docs/adding-a-game.md` has the table. Find every place
-   with: `grep -rn "1623730\|Palworld\|/Pal/" aot scripts`. There is no single config file;
-   each place must be changed. Make the smallest change that works, and keep the Palworld
-   values easy to restore (the user may maintain both).
+4. **Know what is still written for Palworld.** `docs/adding-a-game.md` has the table
+   ("What is still Palworld-specific"): the menu's graphics choices, the touch controls, the
+   save tools, parts of the test robot. The game starts without changing them. Change them
+   only when the game needs it, and keep Palworld working (`GAME` unset must still build it).
 
-4. **Give the game's libraries fixed addresses.** `aot/x64slots.json` holds Palworld's.
-   For a new game start from an empty table; `aot/x64slots.py` fills it when the build runs
-   with `X64DIR` set (as `aot/ios/game.sh` does). Add libraries that should not be
-   translated (a built-in browser, for example) to its `SKIP` list.
+5. **Give the game's libraries fixed addresses.** Nothing to do by hand: `aot/x64slots.py`
+   writes `games/<id>/x64slots.json` on the first build and adds to it later. Never edit or
+   reorder it; commit it. Libraries that should not be translated (a built-in browser, for
+   example) go into `SLOTS_SKIP` in `game.env`.
 
-5. **Find code up front.** Function tables (`aot/starts.py`, `build/aot/coverage` from
+6. **Find code up front.** Function tables (`aot/starts.py`, `build/aot/coverage` from
    `aot/build.sh`), the game's own libraries (`aot/x64starts.sh`), jump tables
-   (`aot/tables.py`, output into `build/pg/inside.bin`), copy routines (`aot/inside.py`).
+   (`aot/tables.py`, output into `build/<id>/phone/inside.bin`), copy routines (`aot/inside.py`).
    Each script's header gives its arguments. Do not guess flags.
 
-6. **Build.** `BUILD_ONLY=1 bash aot/ios/game.sh`. Give it a time limit.
+7. **Build.** `GAME=<id> BUILD_ONLY=1 bash aot/ios/game.sh`. Give it a time limit. The app
+   lands in `build/<id>/phone/PcApp.app`.
 
-7. **Run and record, simulator first.**
-   `SIM=1 QUIET=90 RECORD_MB=600 LIMIT=3600 WATCH=900 bash aot/ios/game.sh 25`
+8. **Run and record, simulator first.**
+   `GAME=<id> SIM=1 QUIET=90 RECORD_MB=600 LIMIT=3600 WATCH=900 bash aot/ios/game.sh 25`
    A run that reaches untranslated code stops with exit 2567, records it, and the next
    round includes it. Exit codes of the loop are in `aot/ios/x64-record.sh`.
 
-8. **Phone.** `QUIET=40 RECORD_MB=600 LIMIT=1500 WATCH=300 bash aot/ios/game.sh 20`.
+9. **Phone.** `GAME=<id> QUIET=40 RECORD_MB=600 LIMIT=1500 WATCH=300 bash aot/ios/game.sh 20`.
+   `APP_ID` and `PHONE` work as before.
    Create the file `aot-harvest` in the app's `Documents/prefix/drive_c` for one run that
    translates all the game's libraries at once.
 
-9. **Reach the world, then loop.** `aot/ios/world-loop.sh` repeats play, collect, rebuild,
-   install. It depends on helpers under `build/pg-dl/` that are not in the repository and
-   on Palworld's screen layout; write equivalents for the new game first (see
-   `aot/ios/play.sh` and `aot/ios/tap.sh`).
+10. **Reach the world, then loop.** `aot/ios/world-loop.sh` repeats play, collect, rebuild,
+    install. It depends on helpers under `build/pg-dl/` that are not in the repository;
+    write equivalents for the new game first (see `aot/ios/play.sh` and `aot/ios/tap.sh`).
+    Teach the robot the game's screens in `games/<id>/screen.py` and `games/<id>/test.env`
+    (the test world's name, `TAP_<screen>`, `PLAY_GOAL`).
 
-10. **Slow memory accesses.** After real play, `aot/ua.py build/pg <logs>` adds uneven
-    accesses to `unaligned.json`; rebuild.
+11. **Slow memory accesses.** After real play, `aot/ua.py build/<id>/phone <logs>` adds
+    uneven accesses to `unaligned.json`; rebuild.
 
-11. **Measure and optimise.** Use the `measure-performance` and `optimize-a-game` skills.
+12. **Measure and optimise.** Use the `measure-performance` and `optimize-a-game` skills.
+    Settings that proved themselves go into `game.env` (`DEFAULT_CVARS`, `SCREEN_W`,
+    `SCREEN_H`, `THREAD_QOS`).
 
-12. **Write it up.** Create `games/<name>.md` in the shape of `games/palworld.md`, add a
-    row to `games/README.md`. Give device, settings, heat state and kind of test for every
+13. **Write it up.** Fill in `games/<id>/README.md` (the template has the shape;
+    `games/palworld/README.md` is a full one), add a row to `games/README.md`. Give device, settings, heat state and kind of test for every
     number. Say what was not tested.
 
 ## When a run fails
@@ -85,7 +101,7 @@ Read the log before changing anything. Mask ids and tokens; never print a log wh
 Known causes are in the README under "Things that cost time":
 
 - Black screen: often a missing Windows library with an error box nobody can see. Look
-  for `[win-text]` lines.
+  for `[win-text]` lines, add the library to `EXTRA_DLLS` in `game.env`, rebuild.
 - `FAIL: signed code could not be mapped`: iOS used an address the game needs. Start again.
 - `vm_allocate ... result=3`: the memory permissions are missing from the profile.
 - `CODESIGNING, Invalid Page` after replacing a Windows library: expected once; fetch

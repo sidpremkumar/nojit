@@ -1,4 +1,4 @@
-// Steam Cloud saves for Palworld. Madeira's SteamCloud.swift compares, plans and transfers; this runs it for one game and keeps its state.
+// Steam Cloud saves for the game (GameConfig: its Steam id, folders and test worlds come from games/<id>/). Madeira's SteamCloud.swift compares, plans and transfers; this runs it for one game and keeps its state.
 // Copies only what changed on one side since the last sync. What changed on both is the player's choice, and whatever a sync replaces is
 // kept in Documents/Save Backups first.
 import CryptoKit
@@ -6,9 +6,9 @@ import SwiftUI
 
 @MainActor final class CloudSaves: ObservableObject {
     static let shared = CloudSaves()
-    static let app = 1623730
+    static let app = GameConfig.steamAppID
     /// The speed tests' own world never leaves the phone.
-    private static let testWorlds = ["E29820EA411869AEBE6ECFACF901C461"]
+    private static let testWorlds = GameConfig.testWorlds
 
     enum Phase: Equatable { case idle, checking, copying(String, Int, Int), failed(String) }
     @Published private(set) var phase = Phase.idle
@@ -36,7 +36,7 @@ import SwiftUI
 
     // The checksum of every save when both sides last had the same, for the signed-in account only.
     private struct Record: Codable { var account: String; var files: [String: String] }
-    private static var folder: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PalWorlds", isDirectory: true) }
+    private static var folder: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(GameConfig.cloudStateFolder, isDirectory: true) }
     private var recordFile: URL { Self.folder.appendingPathComponent("cloud-record.json") }
     private var record: [String: String] {
         guard let account, let d = try? Data(contentsOf: recordFile), let r = try? JSONDecoder().decode(Record.self, from: d), r.account == account else { return [:] }
@@ -54,7 +54,7 @@ import SwiftUI
         if info == nil { info = try await fetcher.fetchAppInfo(appID: UInt32(Self.app)) }
         guard let info else { throw SteamFileError.invalid("Steam did not describe the game's saves.") }
         let drive = Game.drive, steam = drive.appendingPathComponent("Program Files (x86)/Steam", isDirectory: true)
-        return (info, SteamCloudPaths(drive: drive, userFolder: drive.appendingPathComponent("users/mobile", isDirectory: true), installFolder: steam.appendingPathComponent("steamapps/common/Palworld", isDirectory: true),
+        return (info, SteamCloudPaths(drive: drive, userFolder: drive.appendingPathComponent("users/mobile", isDirectory: true), installFolder: steam.appendingPathComponent("steamapps/common/" + GameConfig.installFolder, isDirectory: true),
             remoteFolder: steam.appendingPathComponent("userdata/\(session.steamID & 0xFFFF_FFFF)/\(Self.app)/remote", isDirectory: true), steamID: session.steamID, overrides: info.rootOverrides))
     }
 

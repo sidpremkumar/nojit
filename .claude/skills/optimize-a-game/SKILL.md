@@ -86,7 +86,8 @@ Most were already on. Test each with on/off inside one run.
   +1.7 with fancy lighting off too. Always test the stack, not only the parts.
 
 Settings reach the game through its ini files and through `MADEIRA_CVARS`; see
-`aot/menu/GameSettings.swift` and `aot/ios/look.sh`. A shipping build may ignore some.
+`aot/menu/GameSettings.swift` and `aot/ios/look.sh`. The default `MADEIRA_CVARS` of a
+game is `DEFAULT_CVARS` in `games/<id>/game.env`. A shipping build may ignore some.
 
 ## 5. Frame generation, and its catch
 
@@ -122,7 +123,7 @@ the proof stage. For scale: 60 real frames needs 16.7 ms a frame, and graphics a
 These skills are meant to be updated. When a new finding is **measured**:
 
 1. Append it to the right section above, in one line: what changed, effect, conditions.
-2. Append it to the game's `games/<name>.md` with numbers and conditions: device,
+2. Append it to the game's `games/<id>/README.md` with numbers and conditions: device,
    settings, heat state, single run or on/off inside one run, how many pairs.
 3. Mark findings from another game with the game's name, so nobody reads them as general.
 4. Unmeasured ideas go under "What we would try next", marked untested.

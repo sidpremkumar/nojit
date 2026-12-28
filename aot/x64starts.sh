@@ -1,17 +1,18 @@
 #!/bin/bash
-# Find the starting points of every x64 library that has a fixed address (aot/x64slots.json), once each,
-# and join them into one list of full addresses. usage: x64starts.sh folder out.bin
-cd "$(dirname "$0")/.."; C=build/aot/x64; mkdir -p $C
+# Find the starting points of every x64 library that has a fixed address (the game's slot table,
+# games/<id>/x64slots.json), once each, and join them into one list of full addresses.
+# usage: [GAME=<id>] x64starts.sh folder out.bin
+cd "$(dirname "$0")/.."; source aot/game.sh.inc || exit 1; C=$GAME_X64CACHE; mkdir -p $C
 find "$1" -iname '*.dll' ! -path '*swiftshader*' -print0 | xargs -0 -P 4 -n 1 bash -c '
-  n=$(basename "$0" | tr A-Z a-z); grep -q "\"$n\"" aot/x64slots.json || exit 0
+  n=$(basename "$0" | tr A-Z a-z); grep -q "\"$n\"" "$SLOTS_FILE" || exit 0
   [ -s "'$C'/$n.bin" ] && exit 0
   python3 aot/rebase.py "$0" "'$C'/$n.moved" 140000000 && perl -e "alarm shift; exec @ARGV" 200 build/aot/coverage "'$C'/$n.moved" 0 3 /dev/null "'$C'/$n.tmp" > "'$C'/$n.log" 2>&1 && mv "'$C'/$n.tmp" "'$C'/$n.bin" || echo "no starting points for $n"; rm -f "'$C'/$n.moved"'
 python3 - "$2" "$1" <<'P'
 import json, os, struct, sys
 sys.path.insert(0, 'aot'); from pe import PE
-out = set(); slots = json.load(open('aot/x64slots.json'))
+out = set(); slots = json.load(open(os.environ['SLOTS_FILE']))
 for n, (va, size) in slots.items():
-    f = 'build/aot/x64/%s.bin' % n
+    f = '%s/%s.bin' % (os.environ['GAME_X64CACHE'], n)
     if os.path.exists(f):
         d = open(f, 'rb').read()
         out |= {va + r for r in struct.unpack('<%dI' % (len(d) // 4), d) if r < size}

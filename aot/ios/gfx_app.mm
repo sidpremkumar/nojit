@@ -18,6 +18,11 @@ extern "C" {
 #include "../wine/signed.h"
 #include "PrefixExtractor.h"
 #include "dlls.h"
+// The game: its name, Steam id, paths, start options and settings. The build script writes this file from
+// games/<id>/game.env (game_config_h in aot/game.sh.inc); nothing about one game is written in here.
+#include "GameConfig.generated.h"
+#define GAME_STR_(x) #x
+#define GAME_STR(x) GAME_STR_(x)
 int wineserver_main(int argc, char* argv[]);
 void wineserver_set_nls_dir(const char* path);
 void wineserver_inject_client_fd(int fd);
@@ -58,8 +63,8 @@ extern "C" double pal_longest_wait() { return atomic_exchange(&LongestWait, 0) /
 @implementation GameView
 + (Class)layerClass { return GameLayer.class; }
 // The size the game draws at; the picture is stretched to the screen. MADEIRA_SCREEN_W/H at launch change it.
-static int ScreenW() { static int V = getenv("MADEIRA_SCREEN_W") ? atoi(getenv("MADEIRA_SCREEN_W")) : 960; return V; }
-static int ScreenH() { static int V = getenv("MADEIRA_SCREEN_H") ? atoi(getenv("MADEIRA_SCREEN_H")) : 540; return V; }
+static int ScreenW() { static int V = getenv("MADEIRA_SCREEN_W") ? atoi(getenv("MADEIRA_SCREEN_W")) : GAME_SCREEN_W; return V; }
+static int ScreenH() { static int V = getenv("MADEIRA_SCREEN_H") ? atoi(getenv("MADEIRA_SCREEN_H")) : GAME_SCREEN_H; return V; }
 // A finger on the picture is the game's left mouse button.
 - (void)send:(NSSet<UITouch*>*)Touches to:(void (*)(int, int))Post {
   CGPoint P = [Touches.anyObject locationInView:self];
@@ -118,9 +123,9 @@ static const char* Scene() {
   NSArray* A = NSProcessInfo.processInfo.arguments;
   if (A.count > 1) return [A[1] UTF8String];
   // Opened by its icon: the game, when it is on the phone.
-  static const char Game[] = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Palworld\\Pal\\Binaries\\Win64\\Palworld-Win64-Shipping.exe";
+  static const char Game[] = GAME_EXE_WIN;
   static const BOOL There = [NSFileManager.defaultManager fileExistsAtPath:[Docs stringByAppendingPathComponent:
-      @"prefix/drive_c/Program Files (x86)/Steam/steamapps/common/Palworld/Pal/Binaries/Win64/Palworld-Win64-Shipping.exe"]];
+      @"prefix/drive_c/" GAME_EXE_REL]];
   return There ? Game : "clear";
 }
 
@@ -130,19 +135,16 @@ static void* Wine(void*) {
   if (!setjmp(wine_ios_exit_jmpbuf)) {
     const int Own = !strncmp(Scene(), "C:\\", 3);  // a program on the phone, or the bundled test
     char a0[] = "wine", a1[] = "C:\\scene.exe", *a2 = strdup(Scene());
-    char* argv[] = {a0, Own ? a2 : a1, Own ? nullptr : a2, nullptr};
+    char* argv[20] = {a0, Own ? a2 : a1, Own ? nullptr : a2, nullptr};
     int argc = Own ? 2 : 3;
-    // Palworld's built-in browser is Chromium (libcef.dll, more code than the game), which isn't
-    // translated ahead of time. The game's own -nocef switch leaves it out.
-    char nocef[] = "-nocef";
-    if (Own && strstr(a2, "\\Palworld-Win64-Shipping.exe")) {
-      argv[argc++] = nocef;
-      // The switch alone still loads the library, and its start-up code runs as it loads.
-      // xaudio2_9: the game's own XAudio maps Windows' copy once to look at it, which takes the
-      // only address its signed code can run at; the real load then lands where nothing is signed.
-      // With Windows' copy off, the game uses the one it ships.
-      setenv("WINEDLLOVERRIDES", "libcef=;xaudio2_9=", 1);
-      setenv("MADEIRA_DNS_REFUSE_DISCORD", "1", 1);
+    // The game's own start options, Windows libraries to leave out and Discord handling: GAME_ARGS,
+    // DLL_OVERRIDES and REFUSE_DISCORD in games/<id>/game.env, which also says why each is there.
+    // (Palworld: -nocef leaves out its built-in browser, which holds more code than the game and is not translated.)
+    static char Options[] = GAME_ARGS;
+    if (Own && strstr(a2, GAME_EXE_SUFFIX)) {
+      for (char* p = strtok(Options, " "); p && argc < 19; p = strtok(nullptr, " ")) argv[argc++] = p;
+      if (sizeof GAME_DLL_OVERRIDES > 1) setenv("WINEDLLOVERRIDES", GAME_DLL_OVERRIDES, 1);
+      if (GAME_REFUSE_DISCORD) setenv("MADEIRA_DNS_REFUSE_DISCORD", "1", 1);
     }
     __wine_main(argc, argv);
     dprintf(2, "[app] __wine_main returned\n");
@@ -256,7 +258,7 @@ static void* Run(void*) {
   // Removes them from the game's program folder and (libraries only) the system folder.
   NSString* Strays = [Docs stringByAppendingPathComponent:@"strays.txt"];
   if (NSString* List = [NSString stringWithContentsOfFile:Strays encoding:NSUTF8StringEncoding error:nil]) {
-    NSString* Game = [C stringByAppendingPathComponent:@"Program Files (x86)/Steam/steamapps/common/Palworld/Pal/Binaries/Win64"];
+    NSString* Game = [C stringByAppendingPathComponent:@"" GAME_BIN_REL];
     int Gone = 0;
     for (NSString* Line in [List componentsSeparatedByString:@"\n"]) {
       NSString* Name = Line.lastPathComponent;
@@ -296,20 +298,18 @@ static void* Run(void*) {
   setenv("WINEDLLPATH", Bundle.UTF8String, 1);
   setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler,trace+loaddll", 1);   // as Madeira; err+virtual is chatter
   setenv("MADEIRA_WIN32U", "1", 1);
-  // What measured best on the iPhone 16 Pro Max (docs/bench.tsv). The screen is 960 x 540 with the 3D world drawn at 60 % of that and
-  // scaled up by the game; the game only accepts its scale while running (madeira_cvars.h). Motion blur smeared everything that moved.
-  setenv("MADEIRA_SCREEN_W", "960", 0);
-  setenv("MADEIRA_SCREEN_H", "540", 0);
-  // The second line: small savings that add up (36.9 -> 41.3 fps with GPU particles off too, which stay on here: attacks may use them).
-  setenv("MADEIRA_CVARS", "r.ScreenPercentage=60,r.TemporalAA.Upsampling=1,r.MotionBlurQuality=0,"
-         "r.AmbientOcclusionLevels=0,r.SSR.Quality=0,r.LightShaftQuality=0,r.DepthOfFieldQuality=0,r.BloomQuality=1,foliage.LODDistanceScale=0.5,"
-         "r.DistanceFieldAO=0,r.HeightFieldShadowing=0", 0);      // these two: far trees and mountains were black on High
-  setenv("MADEIRA_MESH_PIXELS", "3", 0);
+  // The game's own defaults (SCREEN_W, SCREEN_H, DEFAULT_CVARS, MESH_PIXELS in games/<id>/game.env); the launch environment still wins.
+  // Palworld: what measured best on the iPhone 16 Pro Max (docs/bench.tsv). The screen is 960 x 540 with the 3D world drawn at 60 % of that
+  // and scaled up by the game; the game only accepts its scale while running (madeira_cvars.h). Motion blur smeared everything that moved.
+  setenv("MADEIRA_SCREEN_W", GAME_STR(GAME_SCREEN_W), 0);
+  setenv("MADEIRA_SCREEN_H", GAME_STR(GAME_SCREEN_H), 0);
+  if (sizeof GAME_DEFAULT_CVARS > 1) setenv("MADEIRA_CVARS", GAME_DEFAULT_CVARS, 0);
+  if (sizeof GAME_MESH_PIXELS > 1) setenv("MADEIRA_MESH_PIXELS", GAME_MESH_PIXELS, 0);
   setenv("MADEIRA_FRAMEGEN", "1", 0);           // a made-up picture between every two real ones: 30 real a second look like 60 (0 = off)
   setenv("MADEIRA_FRAMEGEN_EVEN", "2", 0);
-  // The main game thread is the limit in busy scenes and iOS kept it on the fast cores only three quarters of the time;
-  // as a time-critical thread it stays there (recorded: 75 % -> 100 %). The helpers of long jobs stay on the slow cores.
-  setenv("MADEIRA_THREAD_QOS", "Background*=utility;GameThread=realtime", 0);
+  // THREAD_QOS in game.env. Palworld: the main game thread is the limit in busy scenes and iOS kept it on the fast cores only three quarters
+  // of the time; as a time-critical thread it stays there (recorded: 75 % -> 100 %). The helpers of long jobs stay on the slow cores.
+  if (sizeof GAME_THREAD_QOS > 1) setenv("MADEIRA_THREAD_QOS", GAME_THREAD_QOS, 0);
   setenv("DXMT_LOG_LEVEL", "info", 1);
   setenv("MADEIRA_NO_GL", "1", 1);
   setenv("MADEIRA_CA_BUNDLE", [Bundle stringByAppendingPathComponent:@"cacert.pem"].UTF8String, 1);
@@ -373,15 +373,15 @@ static void* Run(void*) {
     NSString* Rest = [@(Scene()) substringFromIndex:Common.length];
     NSString* Install = [Common stringByAppendingString:[Rest componentsSeparatedByString:@"\\"][0]];
     setenv("MADEIRA_INPROC_STEAM", "1", 1);
-    setenv("MADEIRA_STEAM_HOST_APPID", "1623730", 1);
+    setenv("MADEIRA_STEAM_HOST_APPID", GAME_STR(GAME_STEAM_APP_ID), 1);
     // What Steam sets for a game it starts. It must be there from the start: the game's Steam
     // library reads its copy of the environment as it loads, before the host has run.
-    setenv("SteamAppId", "1623730", 1);
-    setenv("SteamGameId", "1623730", 1);
+    setenv("SteamAppId", GAME_STR(GAME_STEAM_APP_ID), 1);
+    setenv("SteamGameId", GAME_STR(GAME_STEAM_APP_ID), 1);
     setenv("MADEIRA_STEAM_HOST_CLIENT_DIR", SteamDir.UTF8String, 1);
     setenv("MADEIRA_STEAM_HOST_EXPECTED_INSTALL", Install.UTF8String, 1);
     if (!Check) {
-      NSString* File = [SteamGate transferWithAppID:1623730];
+      NSString* File = [SteamGate transferWithAppID:GAME_STEAM_APP_ID];
       if (!File) { Say(@"The Steam sign-in could not be read. Open the app again."); Fail(@"The Steam sign-in could not be read."); return nullptr; }
       setenv("MADEIRA_DOCK_AUTH_FILE", File.UTF8String, 1);
       setenv("MADEIRA_STEAM_HOST_LOGIN", "1", 1);

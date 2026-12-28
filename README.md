@@ -13,7 +13,27 @@ Built on [Madeira](https://github.com/willfaust/Madeira), which brings together
 (Windows) and [DXMT](https://github.com/3Shain/dxmt) (Direct3D to Metal) on iOS. This
 project would not exist without them. Licences are in [NOTICE](NOTICE).
 
+## Supported games
+
+| Game | Status | Device | Folder |
+|---|---|---|---|
+| Palworld (Steam) | Playable in single player, from launch into the world | iPhone 16 Pro Max | [games/palworld](games/palworld/README.md) |
+
+Every game has one folder under [games/](games/README.md). Its `game.env` is a plain
+`KEY=value` file that the scripts read: the game's name, Steam app id, program path, start
+options, the Windows libraries it needs by name and its default settings. The build turns it
+into the app's name and the values compiled into the app, so no script or source file names
+a game. `GAME=<id>` picks the folder; without it the scripts use `palworld`. The folder's
+`README.md` is the game's page: how far it gets and what was measured.
+
 ## Add your game
+
+Copy the template, fill it in, build:
+
+```bash
+cp -r games/_template games/<id>      # then edit games/<id>/game.env: every key is explained in it
+GAME=<id> BUILD_ONLY=1 bash aot/ios/game.sh
+```
 
 We want more games here. [CONTRIBUTING.md](CONTRIBUTING.md) has the rules and how to send
 a result. [docs/adding-a-game.md](docs/adding-a-game.md) is the step-by-step method, mapped
@@ -31,8 +51,8 @@ report (26 December only): [docs/report.html](docs/report.html). Where this star
 [docs/handoff.md](docs/handoff.md).
 
 **What this repository is.** A write-up of a method, and the tools that carry it out.
-It is not a ready-made port. The game-specific addresses in `aot/x64slots.json` belong
-to one build of the game; another build or another game needs its own.
+It is not a ready-made port. The game-specific addresses in `games/<id>/x64slots.json`
+belong to one build of the game; another build or another game needs its own.
 
 ### Using this for another game
 
@@ -43,14 +63,19 @@ General (should carry over):
 - The app shell, build scripts and record loop in `aot/ios/`.
 - The patches to Madeira, FEX and Wine in `patches/`.
 
-Palworld-specific (change or replace):
+Per game, in `games/<id>/` (copy `games/_template`):
 
-- Steam app id 1623730 in `aot/ios/gfx_app.mm`, `aot/menu/CloudSaves.swift` and `aot/menu/art.sh`.
-- Game paths in `aot/menu/art.sh`, `aot/ios/game.sh` and `aot/ios/pc-build.sh`.
-- Hand-tuned replacements for a game's busiest loops are possible, but none are included here.
-- The slot table: `aot/x64slots.json`, regenerated with `aot/x64slots.py`.
-- The menu UI in `aot/menu/`.
+- `game.env`: Steam app id, game folder and program, start options, extra Windows libraries,
+  default picture size and engine settings, build folders.
+- `test.env` and `screen.py`: the test world and screen detection for the test robot.
+- `x64slots.json`: the slot table, written by `aot/x64slots.py` on the first build.
+
+Still written for Palworld in shared code (replace for another game):
+
+- The graphics choices in the menu (`aot/menu/GameSettings.swift`, and their rows in
+  `aot/menu/Menu.swift`) and the touch controls (`aot/menu/Controls.swift`).
 - The save tools in `aot/save/`.
+- Hand-tuned replacements for a game's busiest loops are possible, but none are included here.
 
 The full list and the steps are in [docs/adding-a-game.md](docs/adding-a-game.md).
 
@@ -90,8 +115,9 @@ AI-written code.
 ## Build and run
 
 Needs: Apple silicon Mac, Xcode, the Madeira source in `vendor/madeira-src` with its
-toolchains and built libraries, your own Palworld files in `local/madeira-data`, and
-`local.env` (copy `local.env.example`).
+toolchains and built libraries, your own copy of the game's files in `local/madeira-data`, and
+`local.env` (copy `local.env.example`). The commands below build Palworld; put `GAME=<id>` in
+front for another game folder.
 
 Windows text needs FreeType. These mark the Mac's Homebrew copies (`freetype`, `libpng`,
 `brotli`) as iOS libraries; without them the app builds with no fonts:
@@ -153,6 +179,8 @@ decompressor in your copy of the game; `setopt.py` changes the world's rules; `p
 
 | Path | What |
 |---|---|
+| `games/<id>/` | One folder per game: `game.env` (what the scripts read), its page, its slot table |
+| `aot/game.sh.inc` | Reads `games/$GAME/game.env` for every script, and writes the values the app is compiled with |
 | `aot/record.py` | Turns a run's recordings into signable libraries |
 | `aot/link.cpp` | Joins translated pieces directly to each other before signing |
 | `aot/starts.py`, `aot/missing.py`, `aot/inside.py` | Choose what to translate up front |

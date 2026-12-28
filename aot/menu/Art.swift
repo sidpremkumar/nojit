@@ -1,4 +1,4 @@
-// The menu's picture and logo: Palworld's official art (aot/menu/art.sh puts it in the app).
+// The menu's picture and logo: the game's official art (aot/menu/art.sh puts it in the app).
 import SwiftUI
 
 extension Color {
@@ -23,5 +23,5 @@ struct Backdrop: View {
 }
 struct Logo: View {
     var width: CGFloat
-    var body: some View { Group { if let l = Art.logo { Image(uiImage: l).resizable().scaledToFit() } else { Text("Palworld").font(.largeTitle.bold()).foregroundStyle(.white) } }.frame(width: width).shadow(color: .black.opacity(0.55), radius: 14, y: 4).accessibilityLabel("Palworld").accessibilityAddTraits(.isHeader) }
+    var body: some View { Group { if let l = Art.logo { Image(uiImage: l).resizable().scaledToFit() } else { Text(GameConfig.name).font(.largeTitle.bold()).foregroundStyle(.white) } }.frame(width: width).shadow(color: .black.opacity(0.55), radius: 14, y: 4).accessibilityLabel(GameConfig.name).accessibilityAddTraits(.isHeader) }
 }
