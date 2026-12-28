@@ -1,0 +1,24 @@
+nojit
+Copyright (c) 2026 the nojit author ("the Licensor")
+
+Required Notice: Copyright (c) 2026 the nojit author
+
+The Licensor's original files in this repository are licensed under the
+PolyForm Noncommercial License 1.0.0.
+
+  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  Full text: LICENSES/PolyForm-Noncommercial-1.0.0.md
+             (https://polyformproject.org/licenses/noncommercial/1.0.0)
+
+That licence does NOT cover the following, which keep the licences named in
+NOTICE:
+
+  - patches/            changes to Wine, FEX, DXMT, rpmalloc and Madeira
+  - aot/steam/          Steam sign-in host, built from Madeira Dock
+  - anything fetched or built under vendor/
+
+Commercial use of the covered files is reserved to the Licensor.
+
+This project is not affiliated with or endorsed by Pocketpair, Valve, Apple,
+or the Madeira, Wine, FEX-Emu or DXMT projects. No game files, game art or
+translated game code are included, and no rights to them are granted.

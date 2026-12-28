@@ -1,0 +1,42 @@
+diff --git a/dlls/ws2_32/unixlib.c b/dlls/ws2_32/unixlib.c
+index 96f1666d..3419b867 100644
+--- a/dlls/ws2_32/unixlib.c
++++ b/dlls/ws2_32/unixlib.c
+@@ -782,6 +782,24 @@ static int madeira_dns_refuse_crash( const char *node )
+     return refuse;
+ }
+ 
++/* The Discord library in Palworld ends the whole game (abort) after it reaches its servers. The game
++ * doesn't need it: env.MADEIRA_DNS_REFUSE_DISCORD = 1 answers its names as if offline. */
++static int madeira_dns_refuse_discord( const char *node )
++{
++    static const char *const names[] = { "gaming-sdk.com", "discord.com", "discord.gg", "discordapp.com", "discordapp.net" };
++    const char *e = getenv( "MADEIRA_DNS_REFUSE_DISCORD" );
++    size_t i, len, n;
++
++    if (!node || !e || e[0] != '1') return 0;
++    len = strlen( node );
++    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
++    {
++        n = strlen( names[i] );
++        if (len >= n && !strcasecmp( node + len - n, names[i] ) && (len == n || node[len - n - 1] == '.')) return 1;
++    }
++    return 0;
++}
++
+ static int madeira_dns_getaddrinfo( const char *node, const char *service, const struct addrinfo *hints,
+                                     struct addrinfo **res )
+ {
+@@ -802,6 +820,12 @@ static int madeira_dns_getaddrinfo( const char *node, const char *service, const
+                  node ? node : "(null)", service ? service : "(null)", hints ? hints->ai_family : -1,
+                  hints ? hints->ai_flags : 0, hints ? hints->ai_socktype : 0,
+                  timeout_ms ? " (bounded)" : "" );
++    if (madeira_dns_refuse_discord( node ))
++    {
++        *res = NULL;
++        fprintf( stderr, "[dns] refused #%d \"%s\" (Discord is left offline)\n", n, node );
++        return EAI_NONAME;
++    }
+     if (madeira_dns_refuse_crash( node ))   /* madeira-bcd: dns refuse crash */
+     {
+         *res = NULL;

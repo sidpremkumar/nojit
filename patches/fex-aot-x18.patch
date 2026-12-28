@@ -1,0 +1,13 @@
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 5d0e9a8..3fc032d 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -111,7 +111,7 @@ namespace x64 {
+     ARMEmitter::Reg::r8, ARMEmitter::Reg::r16, ARMEmitter::Reg::r17,
+   };
+ 
+-#ifdef FEX_IOS_HOST
++#if defined(FEX_IOS_HOST) || defined(__APPLE__)
+   // On Apple platforms, x18 is reserved for platform TLS. Do not use it.
+   constexpr std::array<ARMEmitter::Register, 6> RA = {
+     // All these callee saved

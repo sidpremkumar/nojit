@@ -1,0 +1,22 @@
+vendor/
+build/
+logs/
+local.env
+xcuserdata/
+.DS_Store
+local/
+*.rppairing
+__pycache__/
+*.pyc
+*.ipa
+*.mobileprovision
+*.p12
+*.rec
+*.code
+code.bin
+dyn.bin
+*.dylib
+
+# hand-tuned loops for one game stay local
+aot/faster.S
+aot/faster.py

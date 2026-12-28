@@ -1,0 +1,21 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		A1 = {isa = PBXBuildFile; fileRef = A2; };
+		A2 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		A3 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Stub.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B1 = {isa = PBXGroup; children = (B2, A3); sourceTree = "<group>"; };
+		B2 = {isa = PBXGroup; children = (A2); path = Stub; sourceTree = "<group>"; };
+		C1 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1); runOnlyForDeploymentPostprocessing = 0; };
+		D1 = {isa = PBXNativeTarget; buildConfigurationList = F1; buildPhases = (C1); buildRules = (); dependencies = (); name = Stub; productName = Stub; productReference = A3; productType = "com.apple.product-type.application"; };
+		E1 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2700; }; buildConfigurationList = F2; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en); mainGroup = B1; productRefGroup = B1; projectDirPath = ""; projectRoot = ""; targets = (D1); };
+		G1 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_ENTITLEMENTS = Stub/Stub.entitlements; CODE_SIGN_STYLE = Automatic; CODE_SIGN_IDENTITY = "Apple Development"; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 18.0; OTHER_LDFLAGS = ("-framework", UIKit); PRODUCT_NAME = Stub; SDKROOT = iphoneos; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
+		G2 = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; }; name = Debug; };
+		F1 = {isa = XCConfigurationList; buildConfigurations = (G1); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		F2 = {isa = XCConfigurationList; buildConfigurations = (G2); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+	};
+	rootObject = E1;
+}

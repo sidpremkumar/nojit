@@ -1,0 +1,35 @@
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 8e8d7f6..346daae 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -702,9 +702,28 @@ DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemo
+   b.hs end
+   adrp x17, NtDllRedirectionLUT
+   ldr x17, [x17, #:lo12:NtDllRedirectionLUT]
+-  ldr w11, [x17, x16, lsl #2]
+-  add x11, x11, x9
++  ldr w16, [x17, x16, lsl #2]
++  cbz w16, end  // not a fast-forward thunk (already native): leave the target alone
++  add x11, x16, x9
++  ret
+ end:
++  // Outside the LUT: if the target is an x64 fast-forward thunk (48 8b c4 48 89 58 20 55 5d e9
++  // rel32) go to the native function behind it. With signed code nothing else can catch it.
++  ldr x16, [x11]
++  movz x17, #0x8b48
++  movk x17, #0x48c4, lsl #16
++  movk x17, #0x5889, lsl #32
++  movk x17, #0x5520, lsl #48
++  cmp x16, x17
++  b.ne 1f
++  ldrh w16, [x11, #8]
++  movz w17, #0xe95d
++  cmp w16, w17
++  b.ne 1f
++  ldursw x16, [x11, #10]
++  add x11, x11, x16
++  add x11, x11, #14
++1:
+   ret
+ 
+   // Expects target address in x0, and the SP to set in x1

@@ -1,0 +1,109 @@
+NOTICE
+
+This repository holds original work plus changes to, and code from, other
+projects. The top-level LICENSE (PolyForm Noncommercial 1.0.0) covers only the
+original work. Everything below keeps its own licence.
+
+In this repository
+------------------
+
+aot/steam/                          GPL-3.0-or-later
+
+  aot/steam/dock/*.c, *.h
+      Madeira Dock, Copyright 2026 125hz. Unmodified copies from
+      github.com/camhoc/madeira-dock at commit 698e273.
+      GPL-3.0-or-later with the Madeira Converter Exception
+      (aot/steam/dock/LICENSE, COPYING, LICENSE-EXCEPTION.md).
+
+  aot/steam/dock/session.c (the "dock-late-signin" block)
+      Ported by Madeira Dock from BCD 0.1.1023, Copyright 2026 thebcd69 (BCD).
+      GPL-3.0-only with BCD additional terms (aot/steam/dock/LICENSE-BCD.md):
+      keep its notices; a built app's credits screen must show
+      "Includes work from BCD by thebcd69 (https://github.com/thebcd69/bcd-games)"
+
+  aot/steam/host.c, aot/steam/build.sh
+      This project, built from Madeira Dock. GPL-3.0-or-later.
+
+  aot/steam/SteamGate.swift
+      This project, built on Madeira's SwiftSteam (Copyright 2026 Jfishin,
+      125hz). GPL-3.0-or-later.
+
+patches/wine-*.patch                LGPL-2.1-or-later
+      Changes to Wine (Copyright 1993-2026 the Wine project authors), as
+      forked by Madeira.
+
+patches/madeira-signed-code.patch, patches/aot/madeira-unix.patch
+                                    GPL-3.0-or-later
+      Changes to Madeira (Copyright Will Faust and contributors) and its
+      Wine-derived iOS files. GPL-3.0-or-later with the Madeira Converter
+      Exception; Wine-derived parts LGPL-2.1-or-later as marked upstream.
+
+patches/fex-*.patch, patches/aot/fex.patch
+                                    GPL-3.0-or-later
+      Changes to existing files of FEX-Emu (MIT, Copyright FEX-Emu authors)
+      as modified by Madeira (Will Faust, GPL-3.0-or-later). The patched files
+      may only be shared under GPL-3.0-or-later-compatible terms.
+      New files in the same patches (IosFastImports*,
+      make-fast-imports-blob.sh) are marked SPDX-License-Identifier: MIT.
+
+patches/fex-rpmalloc.patch          0BSD
+      rpmalloc (Mattias Jansson; fork commits by Ryan Houdek, Will Faust).
+      0BSD upstream; Madeira's changes GPL-3.0-or-later.
+
+patches/fast-imports-test.cpp       MIT
+      This project; test for the MIT fast-imports files.
+
+Each patch was made by this project in December 2026 (GPL-3.0 section 5(a):
+modified versions carry a notice of the change and its date).
+
+Fetched at build time into vendor/ (not in this repository)
+-----------------------------------------------------------
+
+Madeira app and tooling   https://github.com/willfaust/Madeira (v0.3.3)
+                          GPL-3.0-or-later + Madeira Converter Exception
+Wine fork                 github.com/camhoc/wine, branch madeira-0.3.3
+                          LGPL-2.1-or-later (see its LICENSE-MADEIRA.md)
+FEX fork                  github.com/camhoc/FEX
+                          upstream MIT; Madeira changes GPL-3.0-or-later;
+                          BCD parts GPL-3.0-only + BCD terms
+DXMT fork                 github.com/camhoc/dxmt
+                          MIT up to v0.80, later LGPL-2.1-or-later;
+                          Madeira changes GPL-3.0-or-later
+Madeira Dock              github.com/camhoc/madeira-dock
+                          GPL-3.0-or-later + exception
+rpmalloc                  under FEX/External; 0BSD
+Others bundled by Madeira (Mesa, zstd, xxHash, fmt, libxml2, SoftFloat, ...)
+                          see Madeira's THIRD-PARTY-NOTICES.md and LICENSES/
+Apple Metal Shader Converter
+                          Apple's own agreement; not redistributed here
+LLVM / llvm-mingw toolchains
+                          Apache-2.0 WITH LLVM-exception
+
+Built apps
+----------
+
+A built app links Madeira, the FEX fork, Wine and DXMT. It is a GPL-3.0
+combined work. This project does not distribute built apps.
+
+A built app also contains translated game code and the game's art. It is for
+personal use with your own copy of the game and must not be shared.
+
+Not included, and no rights granted
+-----------------------------------
+
+No game files, translated game code or game art are in this repository.
+
+- Palworld, its files, art, icon and name: Pocketpair, Inc.
+- Steam, the Steam client and Steamworks: Valve Corporation.
+- iOS, Xcode, Metal: Apple Inc.
+
+Do not send these changes upstream
+----------------------------------
+
+The changes in patches/ were written with AI help. FEX-Emu does not accept
+AI-generated code. Do not send them, or work based on them, to FEX-Emu.
+
+patches/current/*.patch             the licence of the tree each one changes:
+                                    fex.patch and madeira.patch GPL-3.0-or-later,
+                                    wine.patch LGPL-2.1-or-later,
+                                    dxmt.patch as DXMT in Madeira (see its LICENSE files)

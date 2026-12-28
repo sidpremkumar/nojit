@@ -1,0 +1,29 @@
+// Stand-ins for the parts of Madeira the graphics test app leaves out.
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+_Thread_local jmp_buf wine_ios_exit_jmpbuf;  // one per Windows "process" thread
+_Thread_local pthread_t wine_ios_main_thread;
+_Thread_local volatile int wine_ios_exit_code, wine_ios_exit_initialized;
+const char wine_build[] = "wine-test";
+const void *dwrite_unix_call_funcs[512], *dwrite_unix_call_wow64_funcs[512];
+const void *secur32_unix_call_funcs[512], *secur32_unix_call_wow64_funcs[512];
+const void *winegstreamer_unix_call_funcs[512], *winegstreamer_unix_call_wow64_funcs[512];
+const void *dxmt_d3d9_unix_call_wow64_funcs[512], *dxmt_winemetal_unix_call_wow64_funcs[512];
+volatile int g_madeira_srv_direct, g_madeira_srv_eco_follow, g_madeira_srv_fgetpath, g_madeira_srv_idle_us,
+             g_madeira_srv_log_all, g_wineserver_should_stop;
+int winios_mouse_routing_enabled(void) { return 0; }
+__attribute__((weak)) double madeira_gpu_meter_busy_seconds(void) { return 0; }
+__attribute__((weak)) unsigned long long madeira_gpu_meter_cmdbufs(void) { return 0; }
+__attribute__((weak)) void madeira_gpu_meter_enable(int on) {}
+#define STUB(n) __attribute__((weak)) long n(void) { static int said; if (!said++) fprintf(stderr, "[stub] " #n "\n"); return 0; }
+STUB(madeira_vkbc_decode) STUB(madeira_wmt_released_class) STUB(wine_launched_process_did_exit)
+STUB(fatal_error) STUB(wine_open_link_requested) STUB(wine_steam_run_requested)
+void shader_compiler_missing(void) { fprintf(stderr, "[stub] the shader compiler (LLVM) is not in this build\n"); abort(); }
+/* The graphics layer's optional extras: screen effects and pictures made up between frames. Off. */
+int madeira_sfx_wanted(void) { return 0; }
+int madeira_sfx_apply(void *cb, void *drawable) { return 0; }
+int madeira_vframes_next(void *layer, int panel_hz, void **out) { return 0; }
+int madeira_vframes_present(void *cb, void *drawable, double min_duration) { return 0; }
+void madeira_vframes_committed(void *cb) {}

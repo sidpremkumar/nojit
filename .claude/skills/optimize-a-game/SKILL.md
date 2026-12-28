@@ -1,0 +1,129 @@
+---
+name: optimize-a-game
+description: Use when a game already runs on the phone through this repository and the goal is more speed, less heat or fewer stutters. Says what to try in what order, what gave real gains for the first game and what gave nothing, and how to record new findings.
+---
+
+# Optimize a game
+
+All numbers below are from the first game (Palworld, iPhone 16 Pro Max, Low settings, real
+frames) and come from `docs/how-we-did-it.md`. They show the size of each effect there, not
+a promise for another game. Measure with the `measure-performance` skill; follow
+`safe-device-testing` on the phone.
+
+## 1. Find the limit first
+
+Do not start by rewriting translated code. The first guess here was "translated code is
+slow"; measuring showed the graphics chip 99% busy and the main game thread working about
+a third of the time.
+
+- The limit differs by scene. Quiet scenes: the graphics chip. Crowds: the main game
+  thread (about 90% of one core).
+- **The "graphics busy" number can mislead.** In the crowd it followed the frame time
+  whatever the graphics settings were. A Metal recording settled it: the chip was idle 61%
+  of the time. When the two disagree, make a recording.
+- A quick check: switch all drawing off (`MADEIRA_BLANK`, see `aot/ios/clocks.py`). The
+  first game then ran at 55–60 fps on a hot phone: the translated game could nearly keep up.
+- Count work per frame (`aot/ios/perframe.py`), not only fps.
+
+## 2. Wins that were real
+
+Start-up and loading: rewrite uneven memory accesses at build time (`aot/record.py`,
+`aot/ua.py`): first frame 42 → 9 s in the simulator. Join jumps before signing
+(`aot/link.cpp`): menu 28 → 60 fps, start 77 → 29 s. Madeira's own switches (fast thread
+sync, disk-backed memory, half-size textures): memory over 6 GB → 4.8 GB.
+
+Graphics (when the chip is the limit):
+
+| Change | Effect |
+|---|---|
+| Lighter distant ground | Graphics time about 81 → 59 ms with the timing tool on |
+| Smaller picture (960 × 540) and TAA instead of TSR | 17.6 → 21.8 fps, rested |
+| Simpler copies of heavy shapes | 21.8 → 24.4 fps, rested |
+| Detail by size on screen | 24.4 → 25.2 fps; the processor was then the limit |
+| Graphics memory from a pool | 26.8 → 32.0 fps, rested |
+| 3D world at 60% size, text sharp | 32–35 → 43 fps in the quiet spot |
+| Lighter effects (shading, reflections, glow, light rays) | 36.9 → 41.3 fps, 12 on/off switches in one run |
+| Better triangle order | About 18% less time per corner in the main step; overall gain unclear |
+
+Processor:
+
+- Memory blocks reused, helpers on slower cores. Rested: none (32.0 vs 31.4 fps). Hot
+  phone: 15.8 → 22.2 fps.
+- Tracking notes only when needed. Crowd of 20x: the worst collapses (2.8 fps) were gone;
+  best speed unchanged.
+- 243 more uneven spots after first play: about 560 interruptions a frame → 1. Very likely
+  the cause of a slow minute, not proven.
+- Main game thread marked time-critical: on the fast cores all the time instead of three
+  quarters. A few percent at most.
+- A thread read the clock 5 million times a second; `MADEIRA_QPC_SPIN_RELIEF` makes it nap.
+
+## 3. Things that did nothing
+
+Do not repeat these without a new reason:
+
+- Resting the phone 20 minutes instead of 4. Telling iOS the app is a game.
+- Raising the priority of busy helper threads (32.8 vs 32.8 ms over 18 pairs).
+- Skipping hidden shapes (0.7 ms at best) or drawing them in simplest form (0.01 ms).
+- Thinning leaves. Unreal's general "fewer animation updates" switch.
+- Capping at 30 fps to stay cool: steadier, but heated just as fast.
+- Leaner translated code: 22% smaller, not faster in the crowd (inside the noise).
+  Smaller code is not automatically faster code.
+- A faster game clock (`aot/tsc.py`): −15% processor time in the capped calm world,
+  unproven in the crowd. Not kept.
+- Hand-tuned replacement loops: faster on the Mac, but one phone run was much slower
+  (21.6 vs 31.1 fps), cause unknown. Possible per game; not included in this repository.
+
+## 4. The game's own hidden settings
+
+Scan the game's program file for setting names (`strings` on the exe, then filter for the
+game's prefix, such as `pal.` for Palworld, and for engine prefixes like `r.` and `p.`).
+Most were already on. Test each with on/off inside one run.
+
+- Pal animation worked out every 3rd or 4th frame: **+1.9 to +3.1 fps in the crowd**, about
+  45 million fewer instructions a frame. Rates 2, 6 and 8 showed little.
+- Cloth physics off, bouncy-part physics off: about +1 fps each alone.
+- **Single results did not add up.** All stacked, over 7 on/off pairs: +0.6 to +1.1 fps,
+  +1.7 with fancy lighting off too. Always test the stack, not only the parts.
+
+Settings reach the game through its ini files and through `MADEIRA_CVARS`; see
+`aot/menu/GameSettings.swift` and `aot/ios/look.sh`. A shipping build may ignore some.
+
+## 5. Frame generation, and its catch
+
+MetalFX builds one frame between each pair of real ones: 30 real + 30 made-up, about 60 shown.
+
+- **Controls still respond like 30**, perhaps slightly slower. Processor work is not reduced.
+- The overlay's FPS counts made-up frames. Always say "real" or "shown".
+- A rate locked to a round number (it locked to exactly 20) points at the presentation
+  path, not speed. There, one game frame held two of the screen's three buffers.
+- `ENV='{"MADEIRA_FRAMEGEN":"0"}'` measures without it.
+
+## 6. Heat
+
+Heat is the long-run limit: iOS cuts the fast cores from about 3.9 to 1.3 GHz. Energy
+savings can show nothing on a rested phone and a lot on a hot one. Measure energy per
+frame (`perframe.py`) and read the `[heat]` lines.
+
+## 7. First-visit stutters
+
+Short drops when entering new areas are still open for the first game; the write-up does
+not prove a cause. Candidates are shaders compiled on first use and code reached for the
+first time. Measure before choosing, and add the cause here when found.
+
+## 8. What we would try next
+
+**Whole-function translation** (untested). Code is translated block by block today, with
+bookkeeping at block edges. `aot/translate.cpp` is the early whole-program translator from
+the proof stage. For scale: 60 real frames needs 16.7 ms a frame, and graphics alone took
+22–26 ms in a normal scene.
+
+## Add what you learn
+
+These skills are meant to be updated. When a new finding is **measured**:
+
+1. Append it to the right section above, in one line: what changed, effect, conditions.
+2. Append it to the game's `games/<name>.md` with numbers and conditions: device,
+   settings, heat state, single run or on/off inside one run, how many pairs.
+3. Mark findings from another game with the game's name, so nobody reads them as general.
+4. Unmeasured ideas go under "What we would try next", marked untested.
+5. No game files, translated code, art or private ids in either file.

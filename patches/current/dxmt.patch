@@ -1,0 +1,2441 @@
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 43759bf..40759c6 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -25,12 +25,24 @@
+ #include <cassert>
+ #include <mutex>
+ #include "dxmt_mem_census.hpp"
++#include "util_env.hpp"
++#include "log/log.hpp"
+ #if defined(__i386__) && !defined(DXMT_MADEIRA)
+ #include <windows.h>
+ #endif
+ 
+ namespace dxmt {
+ 
++static bool
++trackAll() {
++  static const bool on = [] {
++    const bool v = env::getEnvVar("MADEIRA_TRACK_ALL") == "1";
++    ERR("[trackers] made ", v ? "all at once" : "when first used");
++    return v;
++  }();
++  return on;
++}
++
+ 
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+     info_(info),
+@@ -43,7 +55,8 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
+     info_.length = DXMT_PAGE_SIZE;
+   }
+-  fenceTrackers.resize(suballocation_count_);
++  if (trackAll())
++    fenceTrackers.resize(suballocation_count_);
+   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+     info_.memory.set(placed_buffer);
+@@ -75,7 +88,8 @@ BufferAllocation::BufferAllocation(
+   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage)) {
+     assert(0 && "heap-backed buffer doesn't support suballocation");
+   }
+-  fenceTrackers.resize(suballocation_count_);
++  if (trackAll())
++    fenceTrackers.resize(suballocation_count_);
+   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
+     assert(0 && "heap doesn't support placed buffer");
+   }
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 9f2ffd9..df7fe47 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -159,7 +159,16 @@ public:
+   }
+ 
+   DXMT_RESOURCE_RESIDENCY_STATE residencyState;
++  /* One tracker (544 bytes) per suballocation, made when that suballocation is first used: a page of small constant buffers has 16 of
++   * them, and filling them all in for every new buffer took 88% of the submitting thread in a crowded world (MADEIRA_TRACK_ALL=1: as before).
++   * Only the encoding thread uses them. */
+   small_vector<GenericAccessTracker, 1> fenceTrackers;
++  GenericAccessTracker &
++  currentTracker() {
++    if (unlikely(current_suballocation_ >= fenceTrackers.size()))
++      fenceTrackers.resize(current_suballocation_ + 1);
++    return fenceTrackers[current_suballocation_];
++  }
+ 
+ private:
+   BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 4d94c46..ac2ec2c 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -392,7 +392,7 @@ public:
+     retainAllocation(allocation);
+     if (allocation->flags().test(BufferAllocationFlag::GpuReadonly))
+       return;
+-    auto &tracker = allocation->fenceTrackers[allocation->currentSuballocation()];
++    auto &tracker = allocation->currentTracker();
+     track<stage>(tracker, flags);
+   }
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 84b86e5..406b46b 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -153,6 +153,9 @@ madeira_create_drain(void) {
+   }
+   return on;
+ }
++_Atomic int g_madeira_hitch_pso; _Atomic long long g_madeira_hitch_pso_ns;
++static void madeira_pso_done(uint64_t *t0) { atomic_fetch_add(&g_madeira_hitch_pso, 1); atomic_fetch_add(&g_madeira_hitch_pso_ns, (long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - *t0)); }
++#define MADEIRA_PSO_TIMER __attribute__((cleanup(madeira_pso_done))) uint64_t madeira_pso_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+ #define CREATES(name)                                                          \
+   name##_made(void *obj);                                                      \
+   static NTSTATUS name(void *obj) {                                            \
+@@ -271,6 +274,11 @@ static void wmt_stale_check_p(uintptr_t p, const char *where) {
+   }
+ }
+ 
++static int madeira_piece_park(NSObject *o);
++static _Atomic int g_blank;      /* what is not drawn right now (MADEIRA_BLANK, MADEIRA_KINDS) */
++enum { BL_NONE, BL_ALL, BL_SHADOW, BL_DEPTH, BL_GBUFFER, BL_COLOR, BL_COMPUTE, BL_PIXELS, BL_CSCREEN, BL_CTINY, BL_COTHER, BL_GINDIRECT, BL_GGROUND, BL_GSINGLE, BL_GCOPIES, BL_GPIXELS, BL_KINDS };
++static int blank_draw(void), blank_compute(const void *command), blank_part(const void *command);
++
+ static NTSTATUS
+ _NSObject_release(NSObject **obj) {
+   if (wmtr_enabled() && RM_IS_REMOTE((uint64_t)(uintptr_t)*obj)) {
+@@ -283,6 +291,7 @@ _NSObject_release(NSObject **obj) {
+   /* ml820: a guest-local autorelease pool going away is the moment the host
+    * objects it mirrored (command buffers, encoders) are released too. */
+   if (wmtr_enabled() && [*obj isKindOfClass:[NSAutoreleasePool class]]) wmtr_pool_drain();
++  if (*obj && madeira_piece_park(*obj)) return STATUS_SUCCESS;
+   if (*obj && [*obj retainCount] == 1) {   /* ml1155: this release frees it */
+     uint64_t k = __atomic_fetch_add(&g_wmt_rel_n, 1, __ATOMIC_RELAXED) & 16383;
+     g_wmt_rel[k].p = (uintptr_t)*obj; g_wmt_rel[k].cls = object_getClassName(*obj);
+@@ -662,7 +671,7 @@ static void madeira_gpu_meter_attach(id<MTLCommandBuffer> cmdbuf) {
+  * the remote path (wmtr) are not traced. Changes no rendering state. */
+ /* pass-time-1b (0012): a counter sample buffer is at most 32768 B = 4096 samples = 1024 slots of 4. */
+ #define MADEIRA_PT_SLOTS 1024u
+-#define MADEIRA_PT_TOP 64u
++#define MADEIRA_PT_TOP 256u
+ struct madeira_pt_meta {
+   uint8_t kind; /* 1 render, 2 compute */
+   uint8_t ncolor;
+@@ -675,7 +684,72 @@ struct madeira_pt_agg {
+   struct madeira_pt_meta m;
+   uint32_t n;
+   uint64_t vtx, frag; /* GPU ticks */
++  uint64_t verts, draws, insts, indirect, mesh; uint32_t big_n, big_i;
+ };
++/* corners, draws and copies of the pass a slot belongs to; the encoding thread fills it while it encodes that pass */
++struct madeira_pt_geo { uint64_t verts; uint32_t draws, insts, indirect, mesh, big_n, big_i; };
++static struct madeira_pt_geo g_pt_geo[MADEIRA_PT_SLOTS];
++static struct madeira_pt_meta g_pt_meta[MADEIRA_PT_SLOTS];
++static _Thread_local struct madeira_pt_geo *t_pt_geo;
++static _Thread_local struct madeira_pt_meta *t_pt_comp;   /* the compute pass being encoded: labelled by its first dispatch */
++/* names of the programs of a compute pass, and MADEIRA_SKIP_CS = cs_12345678,cs_... to leave some out (to find what they do) */
++struct madeira_pt_cs { char name[12]; uint16_t x, y, z, gx, gy, gz; };
++static struct madeira_pt_cs g_pt_cs[MADEIRA_PT_SLOTS][12];
++static char g_pso_name_key;
++static void madeira_pso_name(id pso, id<MTLFunction> f) {
++  if (pso && f && getenv("MADEIRA_PASS_TIME_TRACE")) objc_setAssociatedObject(pso, &g_pso_name_key, f.name, OBJC_ASSOCIATION_RETAIN);
++}
++static int madeira_pt_skip(const char *name) {
++  static const char *list; static int init;
++  if (!init) { list = getenv("MADEIRA_SKIP_CS"); init = 1; }
++  char n[12]; if (!list || !*name) return 0;
++  snprintf(n, sizeof n, "%.11s", name); return strstr(list, n) != NULL;
++}
++static _Thread_local char t_pt_name[12];
++static inline void madeira_pt_dispatch(uint64_t x, uint64_t y, uint64_t z, uint64_t gx, uint64_t gy, uint64_t gz) {
++  struct madeira_pt_meta *m = t_pt_comp;
++  if (!m) return;
++  if (m->d_fmt < 12) {
++    struct madeira_pt_cs *c = &g_pt_cs[m - g_pt_meta][m->d_fmt];
++    memcpy(c->name, t_pt_name, 12); c->x = x; c->y = y; c->z = z; c->gx = gx; c->gy = gy; c->gz = gz;
++  }
++  if (!m->d_fmt++) { m->w = x; m->h = y; m->c0_fmt = z << 20 | (gx & 1023) << 10 | (gy & 1023); m->pad = gz; }
++}
++/* heaviest shapes of about 3 s, by corners sent; encoding thread only */
++static struct { uint64_t n, inst, draws; } g_pt_mesh[4096];
++static uint32_t g_pt_mesh_lost;
++static uint64_t g_pt_mesh_t;
++static void madeira_pt_mesh(uint64_t n, uint64_t inst) {
++  uint32_t h = (uint32_t)(n * 2654435761u) >> 20;
++  for (unsigned k = 0; k < 16; k++, h = (h + 1) & 4095)
++    if (g_pt_mesh[h].n == n || !g_pt_mesh[h].draws) { g_pt_mesh[h].n = n; g_pt_mesh[h].inst += inst; g_pt_mesh[h].draws++; return; }
++  g_pt_mesh_lost++;
++}
++static int madeira_pt_mesh_cmp(const void *a, const void *b) {
++  const uint64_t *x = a, *y = b; uint64_t p = x[0] * x[1], q = y[0] * y[1];
++  return p < q ? 1 : p > q ? -1 : 0;
++}
++static void madeira_pt_mesh_report(void) {
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), total = 0;
++  if (now - g_pt_mesh_t < 5000000000ull) return;
++  double secs = (now - g_pt_mesh_t) / 1e9; int first = !g_pt_mesh_t; g_pt_mesh_t = now;
++  qsort(g_pt_mesh, 4096, sizeof g_pt_mesh[0], madeira_pt_mesh_cmp);
++  for (unsigned i = 0; i < 4096; i++) total += g_pt_mesh[i].n * g_pt_mesh[i].inst;
++  if (!first) {
++    char line[1200]; int at = snprintf(line, sizeof line, "[pass-mesh] %.1f M corners/s, lost %u; corners x copies/s:", total / secs / 1e6, g_pt_mesh_lost);
++    for (unsigned i = 0; i < 30 && g_pt_mesh[i].draws && at < 1150; i++)
++      at += snprintf(line + at, sizeof line - at, " %llux%.0f(%.0f%%)", g_pt_mesh[i].n, g_pt_mesh[i].inst / secs, 100.0 * g_pt_mesh[i].n * g_pt_mesh[i].inst / total);
++    fprintf(stderr, "%s\n", line);
++  }
++  memset(g_pt_mesh, 0, sizeof g_pt_mesh); g_pt_mesh_lost = 0;
++}
++static inline void madeira_pt_draw(uint64_t n, uint64_t inst) {
++  struct madeira_pt_geo *g = t_pt_geo;
++  if (!g) return;
++  madeira_pt_mesh(n, inst);
++  g->draws++; g->insts += inst; g->verts += n * inst;
++  if (n * inst > (uint64_t)g->big_n * g->big_i) { g->big_n = n; g->big_i = inst; }
++}
+ static struct madeira_pt_meta g_pt_meta[MADEIRA_PT_SLOTS];
+ static struct madeira_pt_agg g_pt_top[MADEIRA_PT_TOP];
+ static id<MTLCounterSampleBuffer> g_pt_samples;
+@@ -743,6 +817,773 @@ static int madeira_pt_on(id<MTLDevice> dev) {
+ }
+ 
+ /* Reserve a slot (4 samples) and remember it on the command buffer. */
++/* A fair comparison inside one run: MADEIRA_AB names one change, which is taken away for 4 seconds, put back for 4, and so on, so that
++ * heat and the scene weigh on both sides alike. The first second after each switch is not counted. Each pair of turns gives one
++ * difference; the log has their average and how sure it is. ground: full detail; ground-plain: every 3rd corner; shapes: the originals;
++ * leaves: all of them (needs MADEIRA_LEAF_PIXELS); threads: the rules in MADEIRA_THREAD_QOS instead of MADEIRA_THREAD_QOS_B;
++ * reuse: small buffers are destroyed and made anew. */
++extern int proc_pid_rusage(int pid, int flavor, void *buffer);
++#include <sys/resource.h>
++static int g_ab_kind = -1; static _Atomic int g_ab_off;      /* off: the change is taken away right now */
++enum { AB_GROUND = 1, AB_GROUND_PLAIN, AB_SHAPES, AB_LEAVES, AB_THREADS, AB_REUSE, AB_PALS, AB_HIDDEN };
++extern void madeira_tq_side(int side);      /* thread_ios.c */
++static int madeira_ab(int kind) { return g_ab_kind == kind && atomic_load_explicit(&g_ab_off, memory_order_relaxed); }
++static int madeira_ab_reuse_off(void) { return madeira_ab(AB_REUSE); }
++static void madeira_ab_present(void) {
++  static const char *const name[] = {"", "ground", "ground-plain", "shapes", "leaves", "threads", "reuse", "pals", "hidden"};
++  if (g_ab_kind < 0) {
++    const char *v = getenv("MADEIRA_AB"); g_ab_kind = 0;
++    for (int i = 1; v && i < 9; i++) if (!strcmp(v, name[i])) g_ab_kind = i;
++    if (v && *v) fprintf(stderr, "[ab] %s: %s\n", v, g_ab_kind ? "on" : "unknown name");
++    if (g_ab_kind) madeira_gpu_meter_enable(1);
++    if (g_ab_kind == AB_THREADS) madeira_tq_side(1);
++  }
++  if (!g_ab_kind) return;
++  static uint64_t turn, from, n, pairs; static int counting; static double at[4], turnv[2][4], sum[2][4], d1[4], d2[4]; static uint64_t f0;
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); n++;
++  if (!turn) turn = now;
++  int end = now - turn >= 4000000000ull, start = !counting && now - turn >= 1000000000ull;
++  if (!end && !start) return;
++  struct rusage_info_v6 u; if (proc_pid_rusage(getpid(), 6, &u)) return;
++  double v[4] = {now / 1e9, madeira_gpu_meter_busy_seconds(), (double)u.ri_instructions, (double)u.ri_energy_nj};
++  if (start) { memcpy(at, v, sizeof at); f0 = n; from = now; counting = 1; return; }
++  int off = atomic_load(&g_ab_off); double frames = n - f0;
++  if (counting && frames > 5) {
++    for (int k = 0; k < 4; k++) turnv[off][k] = (v[k] - at[k]) / frames;
++    if (off && turnv[0][0] > 0) {                /* a turn with, then a turn without */
++      pairs++;
++      for (int k = 0; k < 4; k++) { double d = turnv[1][k] - turnv[0][k]; sum[0][k] += turnv[0][k]; sum[1][k] += turnv[1][k]; d1[k] += d; d2[k] += d * d; }
++      fprintf(stderr, "[ab-pair] %s %llu: ms %.3f %.3f, gpu %.3f %.3f, minstr %.2f %.2f, mj %.3f %.3f\n", name[g_ab_kind], pairs, turnv[0][0] * 1e3, turnv[1][0] * 1e3, turnv[0][1] * 1e3, turnv[1][1] * 1e3,
++              turnv[0][2] * 1e-6, turnv[1][2] * 1e-6, turnv[0][3] * 1e-6, turnv[1][3] * 1e-6);
++      if (pairs % 5 == 0) {
++        static const char *const what[] = {"ms/frame", "GPU ms/frame", "million instructions/frame", "mJ/frame"}; static const double unit[] = {1e3, 1e3, 1e-6, 1e-6};
++        for (int k = 0; k < 4; k++) {
++          double m = d1[k] / pairs, e = sqrt(fmax(0, d2[k] / pairs - m * m) / (pairs - 1));
++          fprintf(stderr, "[ab] %s, %llu pairs: %s with %.2f, without %.2f, saves %.2f +- %.2f\n", name[g_ab_kind], pairs, what[k], sum[0][k] / pairs * unit[k], sum[1][k] / pairs * unit[k], m * unit[k], e * unit[k]);
++        }
++      }
++    }
++  }
++  counting = 0; turn = now; atomic_store(&g_ab_off, !off);
++  if (g_ab_kind == AB_THREADS) madeira_tq_side(off);      /* with: the second set of rules */
++}
++
++/* Ground patches with fewer corners (aot/: Palworld draws a dozen 510 x 510 square landscape patches at full detail, twice or more
++ * a frame: 38 million corners, ~50 ms of GPU time on a phone). Such a draw is 2 x 2 parts of 255 x 255 squares, 6 indices a square,
++ * row by row. Replace the index list by one that uses every 3rd (or 5th) corner inside each part and every corner along the part's
++ * edges, so neighbouring patches still meet exactly. env.MADEIRA_GROUND_STEP = 1 turns it off, 3 (default) or 5.
++ * The original list is only used after its pattern has been checked square by square; anything else is drawn unchanged. */
++#define GROUND_Q 255u
++#define GROUND_N (4u * GROUND_Q * GROUND_Q * 6u)
++struct madeira_ground { id<MTLBuffer> src; uint64_t off; id<MTLBuffer> dst; uint32_t count, sample[8], base[4]; int plain; _Atomic int state; int tries; uint32_t wait; };
++static struct madeira_ground g_ground[32];
++static unsigned g_ground_n;
++static id<MTLCommandQueue> g_ground_queue;
++static os_unfair_lock g_ground_lock = OS_UNFAIR_LOCK_INIT;
++
++/* Probe: which heavy shapes share an index list, and which passes use it (MADEIRA_PASS_TIME_TRACE). Encoding thread. */
++struct madeira_vb { uint64_t addr; uint32_t stride, len; };
++static _Thread_local id<MTLBuffer> t_vb_table;      /* the table of vertex buffers (index 2) and where the current one starts */
++static _Thread_local uint64_t t_vb_off;
++static _Thread_local id<MTLBuffer> t_vt_table;      /* the vertex stage's textures (index 1) */
++static _Thread_local uint64_t t_vt_off;
++static _Thread_local int t_pass_colors; static _Thread_local unsigned t_pass_wide;
++static struct { uint64_t ib, off, vb; uint32_t n, stride, vlen, it, depth, color, insts; int32_t base; uint8_t ibmode; } g_probe[2048];
++static unsigned g_probe_n; static uint64_t g_probe_t;
++static int madeira_vb0(struct madeira_vb *v) {
++  if (!t_vb_table || t_vb_table.storageMode == MTLStorageModePrivate || t_vb_off + 16 > t_vb_table.length) return 0;
++  memcpy(v, (char *)t_vb_table.contents + t_vb_off, sizeof *v); return v->addr != 0;
++}
++static int madeira_probe_cmp(const void *a, const void *b) {
++  const __typeof__(g_probe[0]) *x = a, *y = b; uint64_t p = (uint64_t)x->n * x->insts, q = (uint64_t)y->n * y->insts; return p < q ? 1 : p > q ? -1 : 0;
++}
++static void madeira_probe(id<MTLBuffer> ib, uint64_t off, uint32_t n, uint32_t it, uint32_t inst, int32_t base) {
++  if (atomic_load_explicit(&g_pt_state, memory_order_relaxed) != 1 || n < 3000) return;
++  struct madeira_vb v = {0}; madeira_vb0(&v);
++  unsigned i;
++  for (i = 0; i < g_probe_n; i++) if (g_probe[i].ib == ib.gpuAddress && g_probe[i].off == off && g_probe[i].n == n && g_probe[i].vb == v.addr) break;
++  if (i == g_probe_n) {
++    if (g_probe_n == 2048) return;
++    g_probe_n++; memset(&g_probe[i], 0, sizeof g_probe[i]);
++    g_probe[i].ib = ib.gpuAddress; g_probe[i].off = off; g_probe[i].n = n; g_probe[i].vb = v.addr; g_probe[i].stride = v.stride; g_probe[i].vlen = v.len; g_probe[i].it = it; g_probe[i].base = base; g_probe[i].ibmode = ib.storageMode;
++  }
++  if (t_pass_colors) g_probe[i].color++; else g_probe[i].depth++;
++  g_probe[i].insts += inst;
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  if (!g_probe_t) g_probe_t = now;
++  if (now - g_probe_t < 15000000000ull) return;
++  g_probe_t = now; qsort(g_probe, g_probe_n, sizeof g_probe[0], madeira_probe_cmp);
++  fprintf(stderr, "[mesh-probe] %u shapes\n", g_probe_n);
++  for (i = 0; i < 60 && i < g_probe_n; i++)
++    fprintf(stderr, "[mesh-probe] n=%u it=%u insts=%u depth=%u color=%u ib=%llx+%llx mode=%u vb=%llx stride=%u vlen=%u base=%d\n", g_probe[i].n, g_probe[i].it, g_probe[i].insts,
++            g_probe[i].depth, g_probe[i].color, g_probe[i].ib, g_probe[i].off, g_probe[i].ibmode, g_probe[i].vb, g_probe[i].stride, g_probe[i].vlen, g_probe[i].base);
++  g_probe_n = 0;
++}
++
++static uint32_t madeira_ground_build(const uint32_t *in, uint32_t *out, uint32_t step) {
++  const uint32_t Q = GROUND_Q, V = Q + 1; uint32_t n = 0;
++  uint32_t *g = malloc(V * V * 4);
++  if (!g) return 0;
++  for (unsigned part = 0; part < 4; part++) {
++    const uint32_t *q = in + (size_t)part * Q * Q * 6;
++    for (uint32_t y = 0; y < Q; y++) for (uint32_t x = 0; x < Q; x++) {
++      const uint32_t *t = q + ((size_t)y * Q + x) * 6;          /* 00,11,10, 00,01,11 */
++      if (t[0] != t[3] || t[1] != t[5]) goto bad;
++      if (x && (t[0] != g[y * V + x] || t[4] != g[(y + 1) * V + x])) goto bad;
++      if (y && (t[0] != g[y * V + x] || t[2] != g[y * V + x + 1])) goto bad;
++      g[y * V + x] = t[0]; g[y * V + x + 1] = t[2]; g[(y + 1) * V + x] = t[4]; g[(y + 1) * V + x + 1] = t[1];
++    }
++    for (uint32_t y = 0; y < Q; y += step) for (uint32_t x = 0; x < Q; x += step) {
++      const int L = x == 0, R = x + step == Q, T = y == 0, B = y + step == Q;
++      uint32_t P[4 * 5 + 4], m = 0, cx = L ? x + step : x, cy = T ? y + step : y, c = 0;
++      /* corners around the block in the original winding: (0,0) -> (0,1) -> (1,1) -> (1,0) */
++#define GP(px, py) do { if ((px) == cx && (py) == cy) c = m; P[m++] = g[(py) * V + (px)]; } while (0)
++      for (uint32_t i = 0; i < step; i += L ? 1 : step) GP(x, y + i);
++      for (uint32_t i = 0; i < step; i += B ? 1 : step) GP(x + i, y + step);
++      for (uint32_t i = 0; i < step; i += R ? 1 : step) GP(x + step, y + step - i);
++      for (uint32_t i = 0; i < step; i += T ? 1 : step) GP(x + step - i, y);
++#undef GP
++      for (uint32_t i = 1; i + 1 < m; i++) { out[n++] = P[c]; out[n++] = P[(c + i) % m]; out[n++] = P[(c + i + 1) % m]; }
++    }
++  }
++  free(g);
++  return n;
++bad:
++  free(g);
++  return 0;
++}
++
++static void madeira_ground_finish(struct madeira_ground *e, const uint32_t *in, uint32_t step) {
++  uint32_t *tmp = malloc(GROUND_N * 4), n = tmp ? madeira_ground_build(in, tmp, step) : 0;
++  if (n) {
++    e->dst = [e->src.device newBufferWithBytes:tmp length:n * 4 options:MTLResourceStorageModeShared];
++    e->count = n; e->plain = 1;
++    for (unsigned p = 0; p < 4; p++) {      /* corners numbered row by row? (the pattern itself was checked above) */
++      const uint32_t *q = in + (size_t)p * GROUND_Q * GROUND_Q * 6; e->base[p] = q[0];
++      for (uint32_t y = 0; y < GROUND_Q; y++) for (uint32_t x = 0; x < GROUND_Q; x++) if (q[(y * GROUND_Q + x) * 6] != q[0] + y * 256 + x || q[(y * GROUND_Q + x) * 6 + 1] != q[0] + (y + 1) * 256 + x + 1) e->plain = 0;
++    }
++    for (unsigned i = 0; i < 8; i++) e->sample[i] = in[(GROUND_N / 8) * i + i];
++  }
++  fprintf(stderr, "[ground] patch %u, try %d: %u -> %u corners, first %u %u %u %u %u %u\n", (unsigned)(e - g_ground), e->tries, GROUND_N, n,
++          in[0], in[1], in[2], in[3], in[4], in[5]);
++  free(tmp);
++  atomic_store(&e->state, n && e->dst ? 2 : e->tries < 20 ? 0 : 3);
++}
++
++/* Returns the replacement for a ground draw, or NULL to draw it as it is. Encoding thread. */
++static struct madeira_ground *madeira_ground_for(id<MTLBuffer> buf, uint64_t off) {
++  static int step = -1;
++  if (step < 0) { const char *v = getenv("MADEIRA_GROUND_STEP"); int x = v && *v ? atoi(v) : 3; step = x == 5 || x == 3 ? x : 1; fprintf(stderr, "[ground] step %d\n", step); }
++  if (step == 1 || !buf || wmtr_enabled()) return NULL;
++  struct madeira_ground *e = NULL;
++  os_unfair_lock_lock(&g_ground_lock);
++  for (unsigned i = 0; i < g_ground_n; i++) if (g_ground[i].src == buf && g_ground[i].off == off) { e = &g_ground[i]; break; }
++  if (!e && g_ground_n < 32) { e = &g_ground[g_ground_n++]; e->src = [buf retain]; e->off = off; }
++  os_unfair_lock_unlock(&g_ground_lock);
++  if (!e) return NULL;
++  const uint32_t *in = buf.storageMode == MTLStorageModePrivate ? NULL : (const uint32_t *)((const char *)buf.contents + off);
++  int st = atomic_load(&e->state);
++  if (st == 2) {
++    if (in) for (unsigned i = 0; i < 8; i++) if (e->sample[i] != in[(GROUND_N / 8) * i + i]) return NULL;
++    return e;
++  }
++  if (st || e->wait++ % 30) return NULL;
++  e->tries++;
++  atomic_store(&e->state, 1);
++  if (in) {
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ madeira_ground_finish(e, in, step); });
++    return NULL;
++  }
++  if (!g_ground_queue) g_ground_queue = [buf.device newCommandQueue];
++  id<MTLBuffer> copy = [buf.device newBufferWithLength:GROUND_N * 4 options:MTLResourceStorageModeShared];
++  id<MTLCommandBuffer> cb = [g_ground_queue commandBuffer];
++  id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++  [b copyFromBuffer:buf sourceOffset:off toBuffer:copy destinationOffset:0 size:GROUND_N * 4];
++  [b endEncoding];
++  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; madeira_ground_finish(e, copy.contents, step); [copy release]; }];
++  [cb commit];
++  return NULL;
++}
++
++
++/* ---- Ground fitted to its heights (madeira_ground.h). The plain every-3rd-corner list turns a cliff into a ramp up to 3 squares wide.
++ * The heights are the 512 x 512 picture the vertex stage reads: found by its handle in the stage's table, copied once, and used
++ * only when it is laid out as expected. MADEIRA_GROUND_ERROR: how far off the ground may be, in 1/128 units (32; 0 = plain list). */
++#include "madeira_simplify.h"
++#include "madeira_ground.h"
++#include "madeira_order.h"
++/* MADEIRA_ORDER=0: leave the new lists in the order they come out of the simplifier */
++static void madeira_tidy(uint32_t *idx, uint32_t n, uint32_t vc) {
++  static int on = -1; if (on < 0) { const char *v = getenv("MADEIRA_ORDER"); on = !(v && *v == '0'); fprintf(stderr, "[order] lists are %s\n", on ? "put in a good order" : "left as they come"); }
++  if (!on || !n) return;
++  static _Atomic uint64_t tris, was, now; float a = madeira_order_cost(idx, n, 16); madeira_order(idx, n, vc, 16); float b = madeira_order_cost(idx, n, 16);
++  uint64_t t = atomic_fetch_add(&tris, n / 3) + n / 3; atomic_fetch_add(&was, (uint64_t)(a * (n / 3))); atomic_fetch_add(&now, (uint64_t)(b * (n / 3)));
++  static _Atomic uint32_t k; if (!(++k & (k - 1))) fprintf(stderr, "[order] %u lists, corners worked out per triangle %.2f -> %.2f\n", (unsigned)k, (double)was / t, (double)now / t);
++}
++#define MGT 512
++#define MGP 48
++static struct { uint64_t rid, ident; id<MTLTexture> tex; } g_mgt[MGT];
++struct madeira_patch { uint64_t rid, ident; struct madeira_ground *ground; id<MTLBuffer> dst; uint32_t count; _Atomic int state; int show; uint32_t seen; uint64_t last; };
++static struct madeira_patch g_mgp[MGP];
++static os_unfair_lock g_mgt_lock = OS_UNFAIR_LOCK_INIT; static uint64_t g_mgt_next = 1; static float g_mg_error = -1;
++@interface MadeiraHeightsGone : NSObject { @public uint64_t ident; } @end
++@implementation MadeiraHeightsGone
++- (void)dealloc {
++  os_unfair_lock_lock(&g_mgt_lock);
++  for (int i = 0; i < MGT; i++) if (g_mgt[i].ident == ident) { memset(&g_mgt[i], 0, sizeof g_mgt[i]); break; }
++  os_unfair_lock_unlock(&g_mgt_lock);
++  [super dealloc];
++}
++@end
++static char g_mgt_key;
++/* Every new texture or view passes here; only ones that can hold a patch's heights are remembered. */
++static void madeira_ground_texture(id<MTLTexture> t) {
++  if (!t || t.width != 512 || t.height != 512 || t.textureType != MTLTextureType2D || (t.pixelFormat != MTLPixelFormatBGRA8Unorm && t.pixelFormat != MTLPixelFormatRGBA8Unorm)) return;
++  if (g_mg_error < 0) { const char *v = getenv("MADEIRA_GROUND_ERROR"); g_mg_error = v && *v ? atof(v) : 32; fprintf(stderr, "[ground] fitted to heights, at most %.0f/128 off\n", g_mg_error); }
++  if (g_mg_error <= 0) return;
++  uint64_t rid = [t gpuResourceID]._impl, ident = 0;
++  os_unfair_lock_lock(&g_mgt_lock);
++  int at = -1; for (int i = 0; i < MGT; i++) { if (g_mgt[i].rid == rid && g_mgt[i].ident) { at = i; break; } if (!g_mgt[i].ident && at < 0) at = i; }
++  if (at >= 0) { g_mgt[at].rid = rid; g_mgt[at].ident = ident = g_mgt_next++; g_mgt[at].tex = t; }
++  os_unfair_lock_unlock(&g_mgt_lock);
++  if (!ident) return;
++  MadeiraHeightsGone *g = [MadeiraHeightsGone new]; g->ident = ident; objc_setAssociatedObject(t, &g_mgt_key, g, OBJC_ASSOCIATION_RETAIN); [g release];
++}
++static void madeira_patch_make(struct madeira_patch *p, id<MTLTexture> tex, struct madeira_ground *e) {
++  if (!g_ground_queue) g_ground_queue = [tex.device newCommandQueue];
++  id<MTLBuffer> copy = [tex.device newBufferWithLength:512 * 512 * 4 options:MTLResourceStorageModeShared];
++  id<MTLCommandBuffer> cb = [g_ground_queue commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++  [b copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(512, 512, 1) toBuffer:copy destinationOffset:0 destinationBytesPerRow:2048 destinationBytesPerImage:2048 * 512];
++  [b endEncoding];
++  int red = tex.pixelFormat == MTLPixelFormatBGRA8Unorm ? 2 : 0;
++  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++    int good = done.status == MTLCommandBufferStatusCompleted;
++    static dispatch_queue_t one; static dispatch_once_t once; dispatch_once(&once, ^{ one = dispatch_queue_create("ground", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
++    dispatch_async(one, ^{      /* one at a time: each needs about 80 MB for a moment */
++      const uint8_t *in = copy.contents; uint16_t *h = malloc(512 * 512 * 2); uint32_t *out = malloc(GROUND_N * 4), n = 0; int ok = 0;
++      if (h && out && good) {
++        for (int i = 0; i < 512 * 512; i++) h[i] = (uint16_t)(in[i * 4 + red] << 8 | in[i * 4 + 1]);
++        ok = madeira_ground_heights_ok(h); if (ok) n = madeira_ground_fit_free(h, e->base, g_mg_error, out); if (n) ok = 2; else if (ok) n = madeira_ground_fit(h, e->base, g_mg_error, out);
++      }
++      if (n) { madeira_tidy(out, n, 4u << 16); p->dst = [copy.device newBufferWithBytes:out length:n * 4 options:MTLResourceStorageModeShared]; p->count = n; }
++      fprintf(stderr, "[ground] heights %d of %d: way %d (2 = free, 1 = squares, 0 = not usable), %u -> %u corners\n", (int)(p - g_mgp), MGP, ok, GROUND_N, n);
++      free(h); free(out); [copy release]; atomic_store(&p->state, n && p->dst ? 2 : 3);
++    });
++  }];
++  [cb commit];
++}
++/* The fitted list of the patch about to be drawn, or NULL for the plain one. Encoding thread. */
++static struct madeira_patch *madeira_patch_for(struct madeira_ground *e) {
++  if (g_mg_error <= 0 || !e->plain || !t_vt_table || t_vt_table.storageMode == MTLStorageModePrivate || t_vt_off + 8 > t_vt_table.length) return NULL;
++  const uint64_t *q = (const uint64_t *)((const char *)t_vt_table.contents + t_vt_off); uint64_t left = (t_vt_table.length - t_vt_off) / 8;
++  uint64_t rid = 0, ident = 0; id<MTLTexture> tex = nil; struct madeira_patch *p = NULL, *old = NULL;
++  os_unfair_lock_lock(&g_mgt_lock);
++  for (uint64_t k = 0; k < 24 && k < left && !ident; k++) if (q[k]) for (int i = 0; i < MGT; i++) if (g_mgt[i].ident && g_mgt[i].rid == q[k]) { rid = q[k]; ident = g_mgt[i].ident; tex = g_mgt[i].tex; break; }
++  static int told; if (!ident && told < 3) { told++; fprintf(stderr, "[ground] no 512 x 512 heights in the vertex stage's table: %llx %llx %llx %llx %llx %llx\n", left > 0 ? q[0] : 0, left > 1 ? q[1] : 0, left > 2 ? q[2] : 0, left > 3 ? q[3] : 0, left > 4 ? q[4] : 0, left > 5 ? q[5] : 0); }
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  if (ident) {
++    for (int i = 0; i < MGP; i++) { struct madeira_patch *x = &g_mgp[i]; if (x->ident == ident && x->ground == e) { p = x; break; } if (atomic_load(&x->state) != 1 && (!x->ident || now - x->last > 10000000000ull) && (!old || x->last < old->last)) old = x; }
++    if (!p && old) {
++      p = old; id<MTLBuffer> gone = p->dst; p->dst = nil; p->ident = ident; p->rid = rid; p->ground = e; p->count = 0; p->seen = 0; p->show = 0; atomic_store(&p->state, 0);
++      if (gone) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [gone release]; });
++    }
++  }
++  if (p) p->last = now;
++  /* after a while, so that the game has filled the picture */
++  if (p && ++p->seen == 30) { atomic_store(&p->state, 1); madeira_patch_make(p, tex, e); }
++  os_unfair_lock_unlock(&g_mgt_lock);
++  if (!p) return NULL;
++  if (!t_pass_colors) p->show = atomic_load(&p->state) == 2;      /* changes with a depth pass, so the colour pass agrees */
++  return p->show ? p : NULL;
++}
++
++/* ---- Small buffers come out of big blocks. The game makes thousands of buffers per second, and asking iOS for each one
++ * took about a third of its busiest thread. A piece goes back to its block when the buffer is released, which DXMT does
++ * only after the graphics chip is done with it. New pieces are cleared, as buffers from iOS are.
++ * MADEIRA_SMALL_BUFFERS: the largest size in KB that is handed out this way (0 = off). */
++#define MSB_BLOCKS 16
++static struct { id<MTLHeap> heap; MTLResourceOptions options; } g_msb[MSB_BLOCKS];
++static unsigned g_msb_n; static os_unfair_lock g_msb_lock = OS_UNFAIR_LOCK_INIT;
++static _Atomic uint64_t g_msb_hit, g_msb_miss; static _Atomic int g_msb_last;
++/* Released pieces are kept and handed out again, because making and destroying the objects was itself about a fifth of the thread that
++ * talks to the graphics driver. A kept piece still has the reference DXMT gave up. It is only handed out when that is the last one,
++ * so nothing that still uses it (a command buffer the graphics chip has not finished, a view, a lighter shape) can see it change.
++ * MADEIRA_REUSE_MB: how much may lie waiting (0 = off). */
++#define MPC_CLASSES 64
++#define MPC_KEEP 512
++struct mpc { os_unfair_lock lock; uint32_t head, n; id<MTLBuffer> of[MPC_KEEP]; };
++static struct mpc g_mpc[MSB_BLOCKS][MPC_CLASSES];      /* by the first block with the same options */
++static Class g_mpc_class; static _Atomic int64_t g_mpc_idle; static _Atomic uint64_t g_mpc_taken, g_mpc_busy, g_mpc_full, g_mpc_kept, g_nocopy_made;
++static int madeira_ab_reuse_off(void);
++static int64_t mpc_max(void) {
++  static int64_t max = -1;
++  if (max < 0) { const char *v = getenv("MADEIRA_REUSE_MB"); max = (v && *v ? atoll(v) : 48) << 20; fprintf(stderr, "[reuse] up to %lld MB of released small buffers are kept\n", (long long)(max >> 20)); }
++  return max;
++}
++/* sizes: steps of 256 bytes up to 4 KB, then eight steps for each doubling */
++static unsigned mpc_class(uint64_t len, uint64_t *size) {
++  if (len <= 4096) { unsigned c = len ? (unsigned)((len - 1) >> 8) : 0; *size = (uint64_t)(c + 1) << 8; return c; }
++  unsigned top = 63 - (unsigned)__builtin_clzll(len - 1); uint64_t step = 1ull << (top - 3); unsigned k = (unsigned)((len - 1) >> (top - 3)) & 7;
++  *size = (1ull << top) + (k + 1) * step; return 16 + (top - 12) * 8 + k;
++}
++static unsigned mpc_group(MTLResourceOptions options) { unsigned i = 0, n = g_msb_n; while (i < n && g_msb[i].options != options) i++; return i; }
++static id<MTLBuffer> mpc_take(unsigned g, unsigned c, uint64_t size) {
++  struct mpc *p = &g_mpc[g][c]; id<MTLBuffer> b = nil;
++  if (!p->n) return nil;
++  os_unfair_lock_lock(&p->lock);
++  if (p->n) { b = p->of[p->head]; p->head = (p->head + 1) % MPC_KEEP; p->n--; }
++  os_unfair_lock_unlock(&p->lock);
++  if (!b) return nil;
++  atomic_fetch_sub(&g_mpc_idle, (int64_t)size);
++  if ([b retainCount] != 1) { atomic_fetch_add(&g_mpc_busy, 1); [b release]; return nil; }      /* the longest-waiting one is still in use */
++  atomic_fetch_add(&g_mpc_taken, 1);
++  return b;
++}
++static int madeira_piece_park(NSObject *o) {
++  if (!g_mpc_class || object_getClass(o) != g_mpc_class || !mpc_max() || madeira_ab_reuse_off()) return 0;
++  id<MTLBuffer> b = (id<MTLBuffer>)o; id<MTLHeap> h = [b heap];
++  if (!h) return 0;
++  unsigned i = 0, n = g_msb_n; while (i < n && g_msb[i].heap != h) i++;
++  if (i == n) return 0;
++  uint64_t size, len = b.length; if (len > 128 << 10) return 0;
++  unsigned c = mpc_class(len, &size); if (size != len || c >= MPC_CLASSES) return 0;
++  if (atomic_load(&g_mpc_idle) + (int64_t)size > mpc_max()) { atomic_fetch_add(&g_mpc_full, 1); return 0; }
++  struct mpc *p = &g_mpc[mpc_group(g_msb[i].options)][c]; int ok = 0;
++  os_unfair_lock_lock(&p->lock);
++  if (p->n < MPC_KEEP) { p->of[(p->head + p->n++) % MPC_KEEP] = b; ok = 1; }
++  os_unfair_lock_unlock(&p->lock);
++  if (ok) { atomic_fetch_add(&g_mpc_idle, (int64_t)size); atomic_fetch_add(&g_mpc_kept, 1); } else atomic_fetch_add(&g_mpc_full, 1);
++  return ok;
++}
++
++static id<MTLBuffer> madeira_small_buffer(id<MTLDevice> device, uint64_t length, MTLResourceOptions options) {
++  static long max = -1;
++  if (max < 0) { const char *v = getenv("MADEIRA_SMALL_BUFFERS"); max = (v && *v ? atol(v) : 128) * 1024; fprintf(stderr, "[small-buffers] up to %ld KB\n", max / 1024); }
++  uint64_t all = atomic_load(&g_msb_hit) + atomic_load(&g_msb_miss);
++  if (all && !(all % 100000)) {
++    uint64_t used = 0; for (unsigned i = 0; i < g_msb_n; i++) used += g_msb[i].heap.usedSize;
++    fprintf(stderr, "[small-buffers] from blocks %llu, from iOS %llu, blocks %u, in use %llu MB\n", (unsigned long long)g_msb_hit, (unsigned long long)g_msb_miss, g_msb_n, (unsigned long long)used >> 20);
++    fprintf(stderr, "[reuse] kept %llu, handed out again %llu, still in use %llu, no room %llu, waiting now %lld KB; from game memory %llu\n", (unsigned long long)g_mpc_kept, (unsigned long long)g_mpc_taken, (unsigned long long)g_mpc_busy, (unsigned long long)g_mpc_full, (long long)g_mpc_idle >> 10, (unsigned long long)g_nocopy_made);
++  }
++  id<MTLBuffer> b = nil;
++  if (length <= (uint64_t)max && ((options >> MTLResourceStorageModeShift) & 15) == MTLStorageModeShared) {
++    if (mpc_max()) {      /* rounded up to a common size, so that it fits the next one */
++      uint64_t size; unsigned c = mpc_class(length, &size), g = mpc_group(options); length = size;
++      if (g < g_msb_n && c < MPC_CLASSES && !madeira_ab_reuse_off()) b = mpc_take(g, c, size);
++    }
++    unsigned n = g_msb_n, first = (unsigned)atomic_load(&g_msb_last);
++    for (unsigned k = 0; k < n && !b; k++) {
++      unsigned i = (first + k) % n;
++      if (g_msb[i].options == options && (b = [g_msb[i].heap newBufferWithLength:length options:options])) atomic_store(&g_msb_last, (int)i);
++    }
++    if (!b) {
++      os_unfair_lock_lock(&g_msb_lock);
++      if (g_msb_n == n && n < MSB_BLOCKS) {
++        MTLHeapDescriptor *d = [MTLHeapDescriptor new];
++        d.type = MTLHeapTypeAutomatic; d.size = 32 << 20; d.resourceOptions = options;
++        if ((options & MTLResourceHazardTrackingModeMask) == 0) d.hazardTrackingMode = MTLHazardTrackingModeTracked;   /* what a plain buffer gets */
++        id<MTLHeap> h = [device newHeapWithDescriptor:d]; [d release];
++        if (h) { g_msb[n].heap = h; g_msb[n].options = options; atomic_thread_fence(memory_order_release); g_msb_n = n + 1; atomic_store(&g_msb_last, (int)n); b = [h newBufferWithLength:length options:options]; }
++        fprintf(stderr, "[small-buffers] block %u, options %lx: %s\n", n, (unsigned long)options, b ? "made" : "refused");
++      }
++      os_unfair_lock_unlock(&g_msb_lock);
++    }
++    if (b) { memset(b.contents, 0, length); if (!g_mpc_class) g_mpc_class = object_getClass(b); }
++  }
++  if (b) atomic_fetch_add(&g_msb_hit, 1); else atomic_fetch_add(&g_msb_miss, 1);
++  return b;
++}
++
++/* why a draw stayed as it is, for the list above */
++enum { W_LIGHT, W_NO_TABLE, W_STRIDE, W_NO_POINTS, W_NO_LIST, W_RANGE, W_CHANGED, W_WAITING, W_NO_SHAPE, W_NOT_READY, W_LEVEL, W_OTHER, W_N };
++static const char *const g_why[W_N] = {"lighter", "no table", "other stride", "points unknown", "list unknown", "range", "changed", "waiting", "no shape", "not ready", "full level", "not asked"};
++static _Thread_local int t_ms_why = W_OTHER;
++/* ---- Lighter shapes: heavy triangle lists are swapped for simplified ones (madeira_simplify.h).
++ * The depth pass and the colour pass must draw exactly the same triangles, so a shape is only swapped once a
++ * colour list and a depth list with the same triangles were seen; both then use one new list.
++ * MADEIRA_MESH_ERROR: allowed movement in 1/10000 of the shape's size (0 = off); MADEIRA_MESH_MAX: at most this many units. */
++struct ms_buf { uint64_t addr, id, len; const uint8_t *mem; id<MTLBuffer> buf; int used; };
++/* Each shape gets up to four lighter lists. The first is close enough to use always; the others move more and are
++ * used when the shape is small on screen. How large it is comes from the pixels its depth draw covered a moment ago. */
++#define MS_LEVELS 4
++struct ms_shape { uint64_t vb, sum; uint32_t n, count[MS_LEVELS], at[MS_LEVELS]; float err[MS_LEVELS], area, px; uint32_t serial; uint8_t live, depth, color, built, ready, wide, level, hold, hid; uint32_t lit; id<MTLBuffer> dst; };
++#define MS_VIS 4096
++struct mp_body;
++struct ms_vis { id<MTLBuffer> buf; uint32_t n; atomic_int busy; struct { struct ms_shape *s; struct mp_body *body; uint64_t vb, key; } of[MS_VIS]; };
++static struct ms_vis g_ms_vis[8]; static _Thread_local struct ms_vis *t_vis;
++/* The same counting in the main colour pass tells what really shows. What has not shown for a dozen frames is drawn in its lightest form
++ * in all passes: nothing can be missing when it comes into view, it only gets its detail back a few frames later. MADEIRA_HIDE=1: on.
++ * Off, because it saved nothing (0.01 +- 0.35 ms, docs/bench.tsv "hid"): what it can reach was already in its lightest form. */
++#define MS_HID 12
++static struct ms_vis g_ms_lit[8]; static _Thread_local struct ms_vis *t_lit; static uint32_t g_ms_litn;
++static float g_ms_leaf = -1;
++static uint32_t g_ms_serial; static int g_ms_based; static float g_ms_pixels = -1, g_ms_screen = 518400;
++struct ms_list { uint64_t vb, ib, off; uint32_t n, seen, ix[8]; float px[8][3]; uint8_t used, wide, depth, color, state, told; struct ms_shape *shape; };
++#define MS_BUFS 65536
++#define MS_LISTS 16384
++#define MS_SHAPES 6000
++static struct ms_buf *g_ms_bufs; static struct ms_list *g_ms_lists; static struct ms_shape *g_ms_shapes;
++static os_unfair_lock g_ms_lock = OS_UNFAIR_LOCK_INIT;
++static uint64_t g_ms_next = 1, g_ms_was, g_ms_now, g_ms_said; static float g_ms_error = -1, g_ms_max;
++static unsigned g_ms_nlists, g_ms_stale, g_ms_made;
++static dispatch_queue_t g_ms_queue;
++static int ms_on(void) {
++  if (g_ms_error < 0) {
++    const char *v = getenv("MADEIRA_MESH_ERROR"), *m = getenv("MADEIRA_MESH_MAX");
++    g_ms_max = m && *m ? atof(m) : 4; float e = v && *v ? atof(v) / 10000 : 0.002f;
++    g_ms_bufs = calloc(MS_BUFS, sizeof *g_ms_bufs); g_ms_lists = calloc(MS_LISTS, sizeof *g_ms_lists); g_ms_shapes = calloc(MS_SHAPES, sizeof *g_ms_shapes);
++    g_ms_queue = dispatch_queue_create("madeira.shapes", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_UTILITY, 0));
++    fprintf(stderr, "[shapes] allowed movement %.4f of the size, at most %.1f units\n", e, g_ms_max); g_ms_error = e;
++  }
++  return g_ms_error > 0;
++}
++static uint32_t ms_slot(uint64_t a, uint64_t b, uint64_t c) { a ^= b * 0x9E3779B97F4A7C15ull ^ c * 0xC2B2AE3D27D4EB4Full; a *= 0xBF58476D1CE4E5B9ull; return (uint32_t)(a >> 40); }
++/* Buffers by their address. The slot of a gone buffer keeps id 0 with its address, so searches go on past it. */
++static struct ms_buf *ms_find(uint64_t addr) {
++  for (uint32_t h = ms_slot(addr, 0, 0), k = 0; k < 64; k++) { struct ms_buf *b = &g_ms_bufs[(h + k) % MS_BUFS]; if (b->addr == addr && b->id) return b; if (!b->addr) return NULL; }
++  return NULL;
++}
++@interface MadeiraShapeGone : NSObject { @public uint64_t addr, ident; } @end
++@implementation MadeiraShapeGone
++- (void)dealloc {
++  uint64_t a = addr, d = ident;
++  os_unfair_lock_lock(&g_ms_lock);
++  struct ms_buf *b = ms_find(a); int used = 0; if (b && b->id == d) { b->id = 0; used = b->used; }
++  os_unfair_lock_unlock(&g_ms_lock);
++  if (!used) { [super dealloc]; return; }
++  /* the phone may still be drawing from the new lists for a moment */
++  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), g_ms_queue, ^{
++    id<MTLBuffer> gone[64]; int n = 0;
++    os_unfair_lock_lock(&g_ms_lock);
++    if (g_ms_nlists) for (unsigned i = 0; i < MS_LISTS; i++) if (g_ms_lists[i].used == 1 && (g_ms_lists[i].vb == d || g_ms_lists[i].ib == d)) { g_ms_lists[i].used = 2; g_ms_nlists--; }
++    for (unsigned i = 0; i < MS_SHAPES; i++) if (g_ms_shapes[i].live && g_ms_shapes[i].vb == d && n < 64) { if (g_ms_shapes[i].dst) gone[n++] = g_ms_shapes[i].dst; memset(&g_ms_shapes[i], 0, sizeof g_ms_shapes[i]); }
++    os_unfair_lock_unlock(&g_ms_lock);
++    while (n) [gone[--n] release];
++  });
++  [super dealloc];
++}
++@end
++static char g_ms_key;
++static void madeira_shape_buffer(id<MTLBuffer> buf) {
++  if (!buf || buf.storageMode == MTLStorageModePrivate || buf.length < 4096 || !ms_on()) return;
++  uint64_t addr = buf.gpuAddress; struct ms_buf *f = NULL;
++  os_unfair_lock_lock(&g_ms_lock);
++  for (uint32_t h = ms_slot(addr, 0, 0), k = 0; k < 64; k++) {
++    struct ms_buf *b = &g_ms_bufs[(h + k) % MS_BUFS];
++    if (b->addr == addr) { f = b; break; }
++    if (!b->id && !f) f = b;
++    if (!b->addr) break;
++  }
++  uint64_t ident = 0;
++  if (f) { f->addr = addr; f->id = ident = g_ms_next++; f->len = buf.length; f->mem = buf.contents; f->buf = buf; f->used = 0; g_ms_made++; }
++  os_unfair_lock_unlock(&g_ms_lock);
++  if (!ident) return;
++  MadeiraShapeGone *g = [MadeiraShapeGone new]; g->addr = addr; g->ident = ident;
++  objc_setAssociatedObject(buf, &g_ms_key, g, OBJC_ASSOCIATION_RETAIN); [g release];
++}
++/* Background: find or make the shape of a list. */
++static void ms_work(struct ms_list *l, id<MTLBuffer> ib, id<MTLBuffer> vb, uint64_t vbid, uint64_t off, uint32_t n, int wide, int color, int depth) {
++  const void *in = (const char *)ib.contents + off; const uint8_t *pos = vb.contents; uint32_t vc = (uint32_t)(vb.length / 12);
++  uint64_t sum = madeira_shape_sum(in, wide, n, pos, 12, vc);
++  struct ms_shape *s = NULL, *spare = NULL; int build = 0;
++  os_unfair_lock_lock(&g_ms_lock);
++  if (sum) for (unsigned i = 0; i < MS_SHAPES; i++) {
++    struct ms_shape *q = &g_ms_shapes[i];
++    if (!q->live) { if (!spare) spare = q; continue; }
++    if (q->vb == vbid && q->sum == sum && q->n == n) { s = q; break; }
++  }
++  if (sum && !s && spare) { s = spare; memset(s, 0, sizeof *s); s->live = 1; s->vb = vbid; s->sum = sum; s->n = n; }
++  if (s) { s->depth |= depth; s->color |= color; if (color && !s->built) build = s->built = 1; }
++  os_unfair_lock_unlock(&g_ms_lock);
++  id<MTLBuffer> dst = nil; uint32_t count = 0; struct ms_shape made = {0};
++  if (build) {
++    uint32_t *t = malloc(n * 4ull);
++    if (t) {
++      float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY}, size = 0;
++      for (uint32_t i = 0; i < n; i++) {
++        uint32_t v = t[i] = wide ? ((const uint32_t *)in)[i] : ((const uint16_t *)in)[i]; if (v >= vc) continue;
++        for (int k = 0; k < 3; k++) { float x = ((const float *)(pos + 12ull * v))[k]; if (x < lo[k]) lo[k] = x; if (x > hi[k]) hi[k] = x; }
++      }
++      for (int k = 0; k < 3; k++) size += (hi[k] - lo[k]) * (hi[k] - lo[k]);
++      size = sqrtf(size);
++      /* a shape with few, large triangles is meant for far away and may move more */
++      float limit = fminf(size * g_ms_error, fmaxf(g_ms_max, 0.05f * size / sqrtf(n / 3.0f)));
++      double area = 0;
++      for (uint32_t i = 0; i + 2 < n; i += 3) if (t[i] < vc && t[i + 1] < vc && t[i + 2] < vc) {
++        double N[3]; ms_cross((const float *)(pos + 12ull * t[i]), (const float *)(pos + 12ull * t[i + 1]), (const float *)(pos + 12ull * t[i + 2]), N);
++        area += sqrt(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]) / 2;
++      }
++      float parts[5]; uint32_t pieces = n >= 3000 ? madeira_pieces(t, n, pos, 12, vc, parts) : 0;
++      uint32_t *all = malloc(n * 4ull * MS_LEVELS), *leaf = malloc(n * 4ull), last = n; float piece = 0;
++      made.area = area;
++      for (int k = 0; all && k < MS_LEVELS && isfinite(limit) && limit > 0; k++, limit *= 4) {
++        if (limit > size * 0.04f) limit = size * 0.04f;
++        uint32_t c = madeira_simplify(t, last, pos, 12, vc, limit);
++        if (!c) break;                       /* nothing left, or a damaged list: keep to the levels so far */
++        made.err[k] = limit; last = c;
++        /* loose leaves: fewer of them once one is only a few pixels (g_ms_leaf, halved per level; the 3 as in madeira_shape_for) */
++        const uint32_t *use = t; static const float share[MS_LEVELS] = {1, 0.7f, 0.5f, 0.35f};
++        if (k && leaf && g_ms_leaf > 0 && g_ms_pixels > 0) {
++          uint32_t few = madeira_thin(t, c, pos, 12, vc, share[k], leaf, &piece);
++          if (few) { use = leaf; c = few; made.err[k] = fmaxf(limit, piece * g_ms_pixels * (1 << (k - 1)) / (3 * g_ms_leaf)); }
++        }
++        if (c >= (k && made.count[k - 1] ? made.count[k - 1] : n) * 0.9f) { made.count[k] = k ? made.count[k - 1] : 0; made.at[k] = k ? made.at[k - 1] : 0; continue; }
++        made.count[k] = c; made.at[k] = count; memcpy(all + count, use, c * 4ull); madeira_tidy(all + count, c, vc); count += c;
++      }
++      if (count) {
++        dst = [vb.device newBufferWithLength:count * (wide ? 4 : 2) options:MTLResourceStorageModeShared];
++        if (dst) { if (wide) memcpy(dst.contents, all, count * 4ull); else for (uint32_t i = 0; i < count; i++) ((uint16_t *)dst.contents)[i] = (uint16_t)all[i]; }
++      }
++      free(all); free(leaf);
++      if (pieces) fprintf(stderr, "[shape-parts] %u -> %u %u %u %u corners, size %.0f, %u pieces; triangles in pieces of 1-2 %.0f%%, 3-8 %.0f%%, 9-32 %.0f%%, 33-128 %.0f%%, larger %.0f%%\n", n, made.count[0], made.count[1], made.count[2], made.count[3], size, pieces,
++                          parts[0] * 100, parts[1] * 100, parts[2] * 100, parts[3] * 100, parts[4] * 100);
++      if (n >= 30000 || piece > 0) fprintf(stderr, "[shapes] %u -> %u %u %u %u corners, size %.0f, first movement %.2f, leaf %.1f\n", n, made.count[0], made.count[1], made.count[2], made.count[3], size, made.err[0], piece);
++      free(t);
++    }
++  }
++  os_unfair_lock_lock(&g_ms_lock);
++  if (dst && s->live && s->vb == vbid) { s->dst = dst; memcpy(s->count, made.count, sizeof s->count); memcpy(s->at, made.at, sizeof s->at); memcpy(s->err, made.err, sizeof s->err); s->area = made.area; s->wide = wide; s->px = -1; dst = nil; }
++  if (s && s->live && s->vb == vbid) {
++    /* a depth list that joins several colour lists cannot be matched, so those stay as they are */
++    int joined = 0;
++    for (unsigned i = 0; i < MS_SHAPES; i++) { struct ms_shape *q = &g_ms_shapes[i]; if (q->live && q->vb == vbid && q->depth && !q->color && q->n > s->n) joined = 1; }
++    if (s->depth && !s->color) for (unsigned i = 0; i < MS_SHAPES; i++) { struct ms_shape *q = &g_ms_shapes[i]; if (q->live && q->vb == vbid && q->n < s->n) q->ready = 0; }
++    s->ready = s->dst && s->depth && s->color && !joined;
++    if (l->used == 1 && l->vb == vbid && l->off == off && l->n == n) { l->shape = s; l->state = 2; }
++  }
++  os_unfair_lock_unlock(&g_ms_lock);
++  [dst release]; [ib release]; [vb release];
++}
++/* The lighter list for a draw, or NULL to draw it as it is. Encoding thread, so both buffers are alive. */
++static _Thread_local int g_ms_counted;
++/* What is still the most to draw: corners after all cuts, by the original size of the list. Once a minute. Encoding thread. */
++static struct ms_top { uint32_t n, draws, stride; uint64_t copies, was, now; uint32_t why[16]; } g_top[1024];
++
++static int ms_top_cmp(const void *a, const void *b) { const struct ms_top *x = a, *y = b; return x->now < y->now ? 1 : x->now > y->now ? -1 : 0; }
++static void madeira_top(uint32_t n, uint32_t drawn, uint32_t insts) {
++  static uint64_t since, draws; struct madeira_vb v = {0}; uint32_t h = n * 2654435761u >> 22, k; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  if (!since) since = now;
++  madeira_vb0(&v); draws++;
++  for (k = 0; k < 16; k++) { struct ms_top *t = &g_top[(h + k) & 1023]; if (t->n && (t->n != n || t->stride != v.stride)) continue; t->n = n; t->stride = v.stride; t->draws++; t->copies += insts; t->was += (uint64_t)n * insts; t->now += (uint64_t)drawn * insts; t->why[t_ms_why]++; break; }
++  t_ms_why = W_OTHER;
++  if (now - since < 60000000000ull) return;
++  double secs = (now - since) / 1e9, all = 0, small = 0; since = now;
++  struct ms_top *t = malloc(sizeof g_top); if (!t) return;
++  memcpy(t, g_top, sizeof g_top); memset(g_top, 0, sizeof g_top); qsort(t, 1024, sizeof *t, ms_top_cmp);
++  for (k = 0; k < 1024; k++) { all += t[k].now; if (t[k].n < 1500) small += t[k].now; }
++  fprintf(stderr, "[top-shapes] %.0f draws and %.0f million corners a second after all cuts, %.0f%% in lists under 1500\n", draws / secs, all / secs / 1e6, 100 * small / fmax(all, 1)); draws = 0;
++  for (k = 0; k < 24 && t[k].n; k++) fprintf(stderr, "[top-shapes] %.1f%%: list of %u, drawn as %.0f, %.0f draws and %.0f copies a second, stride %u\n", 100 * t[k].now / all, t[k].n, (double)t[k].now / fmax(t[k].copies, 1), t[k].draws / secs, t[k].copies / secs, t[k].stride);
++  for (k = 0; k < 40 && t[k].n; k++) { char w[300]; int c = 0; w[0] = 0; for (int j = 0; j < W_N; j++) if (t[k].why[j]) c += snprintf(w + c, sizeof w - c, " %s %u%%", g_why[j], (unsigned)(100ull * t[k].why[j] / t[k].draws)); fprintf(stderr, "[top-why] list of %u:%s\n", t[k].n, w); }
++  free(t);
++}
++#include "madeira_pals.h"
++static id<MTLBuffer> madeira_shape_for(id<MTLBuffer> ib, uint64_t off, uint32_t n, int wide, uint32_t insts, uint32_t *count, uint64_t *at, id<MTLRenderCommandEncoder> enc) {
++  struct madeira_vb v;
++  if (n < 1500 || n == GROUND_N || !ms_on() || wmtr_enabled()) return nil;
++  if (!madeira_vb0(&v)) { t_ms_why = W_NO_TABLE; return nil; }
++  if (v.stride != 12) { t_ms_why = W_STRIDE; return nil; }
++  uint64_t ia = ib.gpuAddress; id<MTLBuffer> ret = nil;
++  os_unfair_lock_lock(&g_ms_lock);
++  struct ms_buf *vb = ms_find(v.addr), *xb = ms_find(ia);
++  t_ms_why = !vb ? W_NO_POINTS : !xb ? W_NO_LIST : W_RANGE;
++  if (!xb || off + (uint64_t)n * (wide ? 4 : 2) > xb->len) goto out;
++  if (!vb) { ret = madeira_pal_for(&v, xb, off, n, wide, count, at, enc); g_ms_was += (uint64_t)n * insts; g_ms_now += (uint64_t)(ret ? *count : n) * insts; goto out; }
++  t_ms_why = W_CHANGED;
++  struct ms_list *l = NULL, *spare = NULL;
++  for (uint32_t h = ms_slot(vb->id, xb->id, off ^ (uint64_t)n << 32), k = 0; k < 64; k++) {
++    struct ms_list *q = &g_ms_lists[(h + k) % MS_LISTS];
++    if (q->used == 1 && q->vb == vb->id && q->ib == xb->id && q->off == off && q->n == n) { l = q; break; }
++    if (q->used != 1 && !spare) spare = q;
++    if (!q->used) break;
++  }
++  const uint8_t *in = xb->mem + off; uint32_t vc = (uint32_t)(vb->len / 12);
++  if (!l) {
++    if (!spare) goto out;
++    l = spare; memset(l, 0, sizeof *l); l->used = 1; g_ms_nlists++; l->vb = vb->id; l->ib = xb->id; l->off = off; l->n = n; l->wide = wide; vb->used = xb->used = 1;
++  }
++  /* the game may refill a buffer: look at a few corners each time, and start again when they changed */
++  int fresh = !l->seen, same = 1;
++  for (unsigned j = fresh ? 0 : l->seen % 8, e = fresh ? 8 : j + 1; j < e; j++) {
++    uint32_t at = (uint32_t)((uint64_t)n * (2 * j + 1) / 16), x = wide ? ((const uint32_t *)in)[at] : ((const uint16_t *)in)[at];
++    const float *q = (const float *)(vb->mem + 12ull * (x < vc ? x : 0));
++    if (fresh) { l->ix[j] = x; memcpy(l->px[j], q, 12); }
++    else if (l->ix[j] != x || memcmp(l->px[j], q, 12)) same = 0;
++  }
++  if (!same) { g_ms_stale++; l->used = 2; g_ms_nlists--; if (l->shape && l->shape->vb == l->vb) l->shape->ready = 0; goto out; }
++  l->seen++;
++  if (t_pass_colors) l->color = 1; else l->depth = 1;
++  if ((l->state == 0 && l->seen >= 60) || (l->state == 2 && l->told != l->color + 2 * l->depth)) {
++    l->state = 1; l->told = l->color + 2 * l->depth; uint64_t vbid = vb->id; int c = l->color, d = l->depth; id<MTLBuffer> vbuf = [vb->buf retain]; [ib retain];
++    dispatch_async(g_ms_queue, ^{ ms_work(l, ib, vbuf, vbid, off, n, wide, c, d); });
++  }
++  t_ms_why = l->state != 2 ? W_WAITING : !l->shape ? W_NO_SHAPE : W_NOT_READY;
++  g_ms_was += (uint64_t)n * insts;
++  struct ms_shape *s = l->shape && l->shape->ready && l->shape->vb == l->vb && l->shape->wide == wide ? l->shape : NULL;
++  if (s) {
++    if (!t_pass_colors && s->serial != g_ms_serial) {   /* once per frame, before its first depth draw, so every pass agrees */
++      s->serial = g_ms_serial;
++      int want = 1;
++      if (g_ms_pixels > 0 && s->px >= 0 && s->px < 0.08f * g_ms_screen && s->area > 0) {
++        /* pixels per unit, as if all of its pixels were one copy seen from an average side; three times that for hidden parts */
++        float per = 3 * sqrtf(s->px / (s->area / 4));
++        while (want < MS_LEVELS && s->err[want] > 0 && s->err[want] * per <= g_ms_pixels) want++;
++      }
++      if (madeira_ab(AB_LEAVES)) want = 1;
++      if (s->hid >= MS_HID && !madeira_ab(AB_HIDDEN)) { int w = MS_LEVELS; while (w > 1 && !s->count[w - 1]) w--; if (w > want) { want = w; s->hold = 20; s->level = w; } }
++      if (want < s->level || !s->level) { s->level = want; s->hold = 0; }        /* more detail at once, less only after a while */
++      else if (want > s->level) { if (++s->hold >= 20) { s->level++; s->hold = 0; } }
++      else s->hold = 0;
++    }
++    if (s->level && s->count[s->level - 1] && !madeira_ab(AB_SHAPES)) { ret = s->dst; *count = s->count[s->level - 1]; *at = (uint64_t)s->at[s->level - 1] * (wide ? 4 : 2); }
++    t_ms_why = ret ? W_LIGHT : W_LEVEL;
++    if (t_lit && t_lit->n < MS_VIS) {
++      t_lit->of[t_lit->n].s = s; t_lit->of[t_lit->n].vb = s->vb; [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_lit->n++ * 8]; g_ms_counted = 1;
++    }
++    if (t_vis && t_vis->n < MS_VIS) {
++      t_vis->of[t_vis->n].s = s; t_vis->of[t_vis->n].vb = s->vb;
++      [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_vis->n++ * 8];
++      g_ms_counted = 1;
++    }
++  }
++  g_ms_now += (uint64_t)(ret ? *count : n) * insts;
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  if (now - g_ms_said > 10000000000ull) {
++    unsigned live = 0, ready = 0, lv[MS_LEVELS + 1] = {0}; for (unsigned i = 0; i < MS_SHAPES; i++) { live += g_ms_shapes[i].live; ready += g_ms_shapes[i].ready; if (g_ms_shapes[i].ready) lv[g_ms_shapes[i].level]++; }
++    fprintf(stderr, "[shapes] detail levels in use: %u %u %u %u %u\n", lv[0], lv[1], lv[2], lv[3], lv[4]);
++    fprintf(stderr, "[shapes] lists %u, shapes %u, lighter %u, refilled %u, buffers made %u; corners %.0f -> %.0f million per second\n", g_ms_nlists, live, ready, g_ms_stale, g_ms_made,
++            g_ms_was / 1e6 / ((now - g_ms_said) / 1e9), g_ms_now / 1e6 / ((now - g_ms_said) / 1e9));
++    g_ms_said = now; g_ms_was = g_ms_now = 0;
++  }
++out:
++  os_unfair_lock_unlock(&g_ms_lock);
++  return ret;
++}
++
++/* Probe, MADEIRA_HIDDEN_PROBE=1: how much of the main colour pass covers no pixel at all, by draws and corners. */
++struct mh { id<MTLBuffer> buf; uint32_t n, corners[4096], copies[4096]; uint64_t key[4096]; uint32_t list[4096]; uint8_t why[4096]; atomic_int busy; };
++/* ... and whether the depth passes of the same frame already knew: a draw of which no pixel passed there cannot show later. */
++#define MHK 16384
++static struct { uint64_t key; uint32_t px; } g_mhk[MHK]; static uint32_t t_mhk_keys[2][MHK]; static uint32_t g_mhk_serial[2] = {~0u, ~0u}; static os_unfair_lock g_mhk_lock = OS_UNFAIR_LOCK_INIT;
++static int g_mh_on = -1;
++static uint64_t madeira_draw_key(int color, uint64_t ib, uint64_t off, uint32_t n, uint32_t copies) {
++  struct madeira_vb v = {0}; madeira_vb0(&v);
++  if (g_mhk_serial[color] != g_ms_serial) { g_mhk_serial[color] = g_ms_serial; memset(t_mhk_keys[color], 0, sizeof t_mhk_keys[color]); }
++  uint32_t h = ms_slot(v.addr, ib, off ^ (uint64_t)n << 32 ^ (uint64_t)copies << 20), k = t_mhk_keys[color][h % MHK]++;
++  return ((uint64_t)h << 32 | (k & 4095) << 20 | (g_ms_serial & 0xfffff)) | 1ull << 63;
++}
++static struct mh *g_mh; static _Thread_local struct mh *t_mh;
++static void madeira_hidden_pass(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *d, const struct WMTRenderPassInfo *info) {
++  t_mh = NULL;
++  if (g_mh_on < 0) { const char *v = getenv("MADEIRA_HIDDEN_PROBE"); if (v && *v == '1') g_mh = calloc(8, sizeof *g_mh); g_mh_on = v && *v == '1'; }
++  if (!g_mh_on || t_pass_colors < 4 || !info->depth.texture || info->visibility_buffer) return;
++  for (int i = 0; i < 8; i++) {
++    int z = 0; struct mh *v = &g_mh[i]; if (!atomic_compare_exchange_strong(&v->busy, &z, 1)) continue;
++    if (!v->buf) v->buf = [cb.device newBufferWithLength:4096 * 8 options:MTLResourceStorageModeShared];
++    v->n = 0; d.visibilityResultBuffer = v->buf; t_mh = v;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++      static os_unfair_lock l = OS_UNFAIR_LOCK_INIT; static uint64_t frames, draws, hid, corners, hidc, small, said, known, early, wrong;
++      const uint64_t *px = v->buf.contents; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); (void)done;
++      os_unfair_lock_lock(&l);
++      if (v->n > 100) { for (uint32_t j = 0; j < v->n; j++) { uint64_t c = (uint64_t)v->corners[j] * v->copies[j]; draws++; corners += c; 
++        uint32_t at = (uint32_t)(v->key[j] >> 32) * 31 + (uint32_t)v->key[j] * 7, seen = ~0u; os_unfair_lock_lock(&g_mhk_lock); for (int k = 0; k < 8; k++) if (g_mhk[(at + k) % MHK].key == v->key[j]) { seen = g_mhk[(at + k) % MHK].px; break; } os_unfair_lock_unlock(&g_mhk_lock);
++        if (seen != ~0u) { known += c; if (!seen) { early += c; if (px[j]) wrong++; } }
++        static struct { uint32_t list, why; uint64_t hid, all; } H[256]; if (v->n && !j && !frames) memset(H, 0, sizeof H);
++        for (uint32_t k = 0, h = v->list[j] * 2654435761u >> 24; k < 256; k++) { uint32_t q = (h + k) & 255; if (H[q].list && (H[q].list != v->list[j] || H[q].why != v->why[j])) continue; H[q].list = v->list[j]; H[q].why = v->why[j]; H[q].all += c; if (!px[j]) H[q].hid += c; break; }
++        if (j + 1 == v->n && now - said > 10000000000ull) for (int k = 0; k < 14; k++) { int m = 0; for (int q = 1; q < 256; q++) if (H[q].hid > H[m].hid) m = q; if (!H[m].hid) break; fprintf(stderr, "[hidden] list of %u (%s): %.0f thousand corners a frame, %.0f%% of them unseen\n", H[m].list, g_why[H[m].why], H[m].all / 1e3 / fmax(frames, 1), 100.0 * H[m].hid / H[m].all); H[m].hid = 0; }
++        if (!px[j]) { hid++; hidc += c; } else if (px[j] < 64) small += c; } frames++; }
++      if (now - said > 10000000000ull && frames) {
++        fprintf(stderr, "[hidden] a frame: %.0f draws, %.2f million corners; no pixel seen of %.0f draws (%.0f%%), %.0f%% of the corners; under 64 pixels: %.0f%% of the corners\n", (double)draws / frames, corners / 1e6 / frames, (double)hid / frames, 100.0 * hid / draws, 100.0 * hidc / corners, 100.0 * small / corners);
++        fprintf(stderr, "[hidden] found in the depth passes too: %.0f%% of the corners; those already knew that nothing shows: %.0f%% of the corners; wrongly so: %llu draws\n", 100.0 * known / corners, 100.0 * early / corners, (unsigned long long)wrong);
++        said = now; frames = draws = hid = corners = hidc = small = known = early = wrong = 0;
++      }
++      os_unfair_lock_unlock(&l); atomic_store(&v->busy, 0);
++    }];
++    return;
++  }
++}
++/* Test, MADEIRA_SKIP=1: leave out of the main colour pass what showed no pixel for a dozen frames (looked at again every 16th frame).
++ * Not for playing: something that comes into view can be missing for up to 16 frames. It tells what a real test for hidden things could save. */
++#define SK 8192
++static struct { uint32_t key; uint8_t hid; } g_sk[SK]; static struct ms_vis g_sk_vis[8]; static _Thread_local struct ms_vis *t_sk;
++static uint16_t g_sk_nth[SK]; static _Atomic uint64_t g_sk_c, g_sk_all;
++static int sk_find(uint32_t key) { for (uint32_t i = 0, h = key * 2654435761u; i < 16; i++) { uint32_t at = ((h >> 19) + i) & (SK - 1); if (g_sk[at].key == key) return at; if (!g_sk[at].key) { g_sk[at].key = key; g_sk[at].hid = 0; return at; } } return -1; }
++static int sk_draw(id<MTLRenderCommandEncoder> enc, uint64_t ib, uint64_t off, uint32_t n, uint32_t copies, uint32_t corners) {   /* 1: leave it out */
++  struct madeira_vb v = {0}; madeira_vb0(&v); uint32_t h = ms_slot(v.addr, ib, off ^ (uint64_t)n << 32 ^ (uint64_t)copies << 20), nth = g_sk_nth[h % SK]++;
++  int at = sk_find((h ^ nth * 0x9E3779B1u) | 1); g_sk_all += (uint64_t)corners * copies;
++  if (at < 0) return 0;
++  if (g_sk[at].hid >= 12 && !madeira_ab(AB_HIDDEN) && ((g_ms_serial + at) & 15)) { g_sk_c += (uint64_t)corners * copies; return 1; }
++  if (t_sk->n < MS_VIS) { t_sk->of[t_sk->n].key = at; [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_sk->n++ * 8]; g_ms_counted = 1; }
++  return 0;
++}
++static void sk_pass(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *d, const struct WMTRenderPassInfo *info) {
++  static int on = -1; t_sk = NULL; if (on < 0) { const char *v = getenv("MADEIRA_SKIP"); on = v && *v == '1'; }
++  if (!on || t_pass_colors < 4 || !info->depth.texture || info->visibility_buffer || d.visibilityResultBuffer) return;
++  for (int i = 0; i < 8; i++) {
++    int z = 0; struct ms_vis *v = &g_sk_vis[i]; if (!atomic_compare_exchange_strong(&v->busy, &z, 1)) continue;
++    if (!v->buf) v->buf = [cb.device newBufferWithLength:MS_VIS * 8 options:MTLResourceStorageModeShared];
++    if (!v->buf) { atomic_store(&v->busy, 0); break; }
++    v->n = 0; d.visibilityResultBuffer = v->buf; t_sk = v; memset(g_sk_nth, 0, sizeof g_sk_nth);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++      const uint64_t *px = v->buf.contents; static uint32_t k;
++      if (done.status == MTLCommandBufferStatusCompleted) for (uint32_t j = 0; j < v->n; j++) { uint8_t *h = &g_sk[v->of[j].key].hid; *h = px[j] ? 0 : *h < 255 ? *h + 1 : 255; }
++      if (++k % 600 == 0) fprintf(stderr, "[skip] left out %.0f%% of the corners in the main colour pass\n", 100.0 * g_sk_c / (g_sk_all ? g_sk_all : 1));
++      atomic_store(&v->busy, 0);
++    }];
++    break;
++  }
++}
++/* A pass begins. Depth-only passes count the pixels of each shape for the next frames. */
++static void madeira_shape_pass(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *d, const struct WMTRenderPassInfo *info) {
++  t_vis = NULL; t_lit = NULL; madeira_hidden_pass(cb, d, info); sk_pass(cb, d, info);
++  if (!ms_on() || wmtr_enabled()) return;
++  static int hide = -1; if (hide < 0) { const char *v = getenv("MADEIRA_HIDE"); hide = v && *v == '1'; fprintf(stderr, "[shapes] what does not show is %s\n", hide ? "drawn in its lightest form" : "drawn like the rest"); }
++  if (hide && !t_mh && !t_sk && t_pass_colors >= 4 && info->depth.texture && !info->visibility_buffer) for (int i = 0; i < 8; i++) {
++    int z = 0; struct ms_vis *v = &g_ms_lit[i]; if (!atomic_compare_exchange_strong(&v->busy, &z, 1)) continue;
++    if (!v->buf) v->buf = [cb.device newBufferWithLength:MS_VIS * 8 options:MTLResourceStorageModeShared];
++    if (!v->buf) { atomic_store(&v->busy, 0); break; }
++    v->n = 0; d.visibilityResultBuffer = v->buf; t_lit = v;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++      const uint64_t *px = v->buf.contents;
++      if (done.status == MTLCommandBufferStatusCompleted) {
++        os_unfair_lock_lock(&g_ms_lock); uint32_t now = ++g_ms_litn;      /* one shape can be in several draws: it shows if one of them does */
++        for (uint32_t j = 0; j < v->n; j++) if (px[j]) { struct ms_shape *s = v->of[j].s; struct mp_body *b = v->of[j].body; if (s) { if (s->vb == v->of[j].vb) { s->hid = 0; s->lit = now; } } else if (b->addr == v->of[j].vb) { b->hid = 0; b->lit = now; } }
++        for (uint32_t j = 0; j < v->n; j++) if (!px[j]) { struct ms_shape *s = v->of[j].s; struct mp_body *b = v->of[j].body; if (s) { if (s->vb == v->of[j].vb && s->lit != now) { s->lit = now; if (s->hid < 255) s->hid++; } } else if (b->addr == v->of[j].vb && b->lit != now) { b->lit = now; if (b->hid < 255) b->hid++; } }
++        static uint32_t said; if (now - said >= 600) { said = now; uint32_t dark = 0; for (uint32_t j = 0; j < v->n; j++) dark += !px[j]; fprintf(stderr, "[shapes] of %u lighter shapes and bodies in the colour pass %u do not show\n", v->n, dark); }
++        os_unfair_lock_unlock(&g_ms_lock);
++      }
++      atomic_store(&v->busy, 0);
++    }];
++    break;
++  }
++  if (g_ms_pixels < 0) { const char *v = getenv("MADEIRA_MESH_PIXELS"); g_ms_pixels = v && *v ? atof(v) : 1; fprintf(stderr, "[shapes] farther shapes may move %.2f pixels\n", g_ms_pixels); }
++  if (g_ms_leaf < 0) { const char *v = getenv("MADEIRA_LEAF_PIXELS"); g_ms_leaf = v && *v ? atof(v) : 0; fprintf(stderr, "[shapes] fewer leaves below %.1f pixels\n", g_ms_leaf); }
++  if (t_pass_colors >= 4) g_ms_based = 1;
++  if (t_pass_colors || !info->depth.texture) return;
++  if (g_ms_based) { g_ms_based = 0; g_ms_serial++; }
++  if (g_ms_pixels <= 0 || info->visibility_buffer) return;
++  id<MTLTexture> dt = (id<MTLTexture>)info->depth.texture;
++  if (dt.width < 400 || dt.width <= dt.height) return;       /* shadow maps are square */
++  g_ms_screen = (float)dt.width * dt.height;
++  for (int i = 0; i < 8; i++) {
++    int z = 0; struct ms_vis *v = &g_ms_vis[i];
++    if (!atomic_compare_exchange_strong(&v->busy, &z, 1)) continue;
++    if (!v->buf) v->buf = [cb.device newBufferWithLength:MS_VIS * 8 options:MTLResourceStorageModeShared];
++    if (!v->buf) { atomic_store(&v->busy, 0); return; }
++    v->n = 0; d.visibilityResultBuffer = v->buf; t_vis = v;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++      const uint64_t *px = v->buf.contents;
++      if (done.status == MTLCommandBufferStatusCompleted) {
++        os_unfair_lock_lock(&g_ms_lock);
++        if (g_mh_on > 0) { os_unfair_lock_lock(&g_mhk_lock); for (uint32_t j = 0; j < v->n; j++) { uint64_t key = v->of[j].key; if (!key) continue; uint32_t at = (uint32_t)(key >> 32) * 31 + (uint32_t)key * 7, w = 0; for (uint32_t k = 0; k < 8; k++) { uint64_t o = g_mhk[(at + k) % MHK].key; if ((o & 0xfffff) != (key & 0xfffff) || !o) { w = k; break; } } g_mhk[(at + w) % MHK].key = key; g_mhk[(at + w) % MHK].px = (uint32_t)MIN(px[j], 0xfffffffeull); } os_unfair_lock_unlock(&g_mhk_lock); }
++        for (uint32_t j = 0; j < v->n; j++) { struct ms_shape *s = v->of[j].s; struct mp_body *b = v->of[j].body; if (!s) { if (b && b->addr == v->of[j].vb) b->px = fmaxf((float)px[j], b->px * 0.97f); continue; } if (s->vb == v->of[j].vb) s->px = fmaxf((float)px[j], s->px * 0.97f); }
++        os_unfair_lock_unlock(&g_ms_lock);
++      }
++      atomic_store(&v->busy, 0);
++    }];
++    return;
++  }
++}
++
+ static uint32_t madeira_pt_slot(id<MTLCommandBuffer> cb, const struct madeira_pt_meta *meta) {
+   os_unfair_lock_lock(&g_pt_lock);
+   uint32_t slot = g_pt_next++ % MADEIRA_PT_SLOTS;
+@@ -760,6 +1601,9 @@ static uint32_t madeira_pt_slot(id<MTLCommandBuffer> cb, const struct madeira_pt
+ 
+ static void madeira_pt_attach_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *descriptor,
+                                      const struct WMTRenderPassInfo *info) {
++  t_vb_table = nil; t_vb_off = 0; t_vt_table = nil; t_vt_off = 0; t_pass_colors = 0; t_pass_wide = info->depth.texture ? (unsigned)((id<MTLTexture>)info->depth.texture).width : 0;
++  for (unsigned i = 0; i < 8; i++) if (info->colors[i].texture) t_pass_colors++;
++  madeira_shape_pass(cb, descriptor, info);
+   if (!madeira_pt_on(cb.device)) return;
+   struct madeira_pt_meta m;
+   memset(&m, 0, sizeof m);
+@@ -790,6 +1634,8 @@ static void madeira_pt_attach_render(id<MTLCommandBuffer> cb, MTLRenderPassDescr
+   }
+   if (!m.w) { m.w = info->render_target_width; m.h = info->render_target_height; }
+   uint32_t slot = madeira_pt_slot(cb, &m);
++  madeira_pt_mesh_report();
++  t_pt_geo = &g_pt_geo[slot]; memset(t_pt_geo, 0, sizeof *t_pt_geo);
+   MTLRenderPassSampleBufferAttachmentDescriptor *a = descriptor.sampleBufferAttachments[0];
+   a.sampleBuffer = g_pt_samples;
+   a.startOfVertexSampleIndex = slot * 4;
+@@ -806,6 +1652,7 @@ static id<MTLComputeCommandEncoder> madeira_pt_compute_encoder(id<MTLCommandBuff
+   m.kind = 2;
+   m.c0_load = m.c0_store = m.d_load = m.d_store = 255;
+   uint32_t slot = madeira_pt_slot(cb, &m);
++  t_pt_comp = &g_pt_meta[slot];
+   MTLComputePassDescriptor *d = [[MTLComputePassDescriptor alloc] init];
+   d.dispatchType = type;
+   MTLComputePassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
+@@ -849,11 +1696,12 @@ static void madeira_pt_report_locked(void) {
+           secs, g_pt_render_n / secs, g_pt_vtx * ms_s, g_pt_frag * ms_s, g_pt_compute_n / secs, g_pt_comp * ms_s,
+           g_pt_unsampled, g_pt_other_n, g_pt_other_ticks * ms_s, ns_per_tick);
+   qsort(g_pt_top, MADEIRA_PT_TOP, sizeof g_pt_top[0], madeira_pt_cmp);
+-  for (unsigned i = 0; i < 8 && g_pt_top[i].n; i++) {
++  for (unsigned i = 0; i < 24 && g_pt_top[i].n; i++) {
+     const struct madeira_pt_agg *t = &g_pt_top[i];
+     double per = ns_per_tick / 1e6 / t->n;
+     if (t->m.kind == 2) {
+-      fprintf(stderr, "[pass-time] top %u) compute: %.0f/s, %.3f ms per pass, %.1f ms/s\n", i + 1, t->n / secs,
++      fprintf(stderr, "[pass-time] top %u) compute %ux%ux%u groups of %ux%ux%u, %u dispatches: %.0f/s, %.3f ms per pass, %.1f ms/s\n", i + 1,
++              t->m.w, t->m.h, t->m.c0_fmt >> 20, t->m.c0_fmt >> 10 & 1023, t->m.c0_fmt & 1023, t->m.pad, t->m.d_fmt, t->n / secs,
+               t->vtx * per, (t->vtx + t->frag) * ms_s);
+       continue;
+     }
+@@ -863,6 +1711,9 @@ static void madeira_pt_report_locked(void) {
+             i + 1, t->m.w, t->m.h, t->m.ncolor, t->m.c0_fmt, madeira_pt_act(t->m.c0_load, 0),
+             madeira_pt_act(t->m.c0_store, 1), t->m.depth ? "yes" : "no", t->m.d_fmt, madeira_pt_act(t->m.d_load, 0),
+             madeira_pt_act(t->m.d_store, 1), t->n / secs, t->vtx * per, t->frag * per, (t->vtx + t->frag) * ms_s);
++    fprintf(stderr, "[pass-geo] top %u) per pass: %.0f corners in %.0f draws (%.0f copies), %.1f indirect, %.1f mesh | biggest draw %u corners x %u copies\n",
++            i + 1, (double)t->verts / t->n, (double)t->draws / t->n, (double)t->insts / t->n, (double)t->indirect / t->n,
++            (double)t->mesh / t->n, t->big_n, t->big_i);
+   }
+   memset(g_pt_top, 0, sizeof g_pt_top);
+   g_pt_render_n = g_pt_compute_n = g_pt_unsampled = g_pt_other_n = 0;
+@@ -871,7 +1722,7 @@ static void madeira_pt_report_locked(void) {
+   g_pt_win_gpu = gpu;
+ }
+ 
+-static void madeira_pt_add_locked(const struct madeira_pt_meta *m, uint64_t vtx, uint64_t frag) {
++static void madeira_pt_add_locked(const struct madeira_pt_meta *m, uint64_t vtx, uint64_t frag, const struct madeira_pt_geo *g) {
+   for (unsigned i = 0; i < MADEIRA_PT_TOP; i++) {
+     struct madeira_pt_agg *t = &g_pt_top[i];
+     if (t->n && memcmp(&t->m, m, sizeof *m)) continue;
+@@ -879,6 +1730,10 @@ static void madeira_pt_add_locked(const struct madeira_pt_meta *m, uint64_t vtx,
+     t->n++;
+     t->vtx += vtx;
+     t->frag += frag;
++    if (g) {
++      t->verts += g->verts; t->draws += g->draws; t->insts += g->insts; t->indirect += g->indirect; t->mesh += g->mesh;
++      if ((uint64_t)g->big_n * g->big_i > (uint64_t)t->big_n * t->big_i) { t->big_n = g->big_n; t->big_i = g->big_i; }
++    }
+     return;
+   }
+   g_pt_other_n++;
+@@ -907,7 +1762,16 @@ static void madeira_pt_commit(id<MTLCommandBuffer> cb) {
+         uint64_t c = ts[1].timestamp - ts[0].timestamp;
+         g_pt_compute_n++;
+         g_pt_comp += c;
+-        madeira_pt_add_locked(&m, c, 0);
++        static uint64_t told; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (c > 4000000 && now - told > 5000000000ull) {
++          told = now; char line[1000]; int at = snprintf(line, sizeof line, "[pass-cs] %.1f ms, %u dispatches:", c / 1e6, m.d_fmt);
++          for (unsigned k = 0; k < 12 && k < m.d_fmt && at < 930; k++) {
++            const struct madeira_pt_cs *q = &g_pt_cs[slot][k];
++            at += snprintf(line + at, sizeof line - at, " %s(%ux%ux%u of %ux%ux%u)", q->name, q->x, q->y, q->z, q->gx, q->gy, q->gz);
++          }
++          fprintf(stderr, "%s\n", line);
++        }
++        madeira_pt_add_locked(&m, c, 0, 0);
+         continue;
+       }
+       uint64_t v = madeira_pt_ts_ok(ts[0].timestamp, ts[1].timestamp) ? ts[1].timestamp - ts[0].timestamp : 0;
+@@ -916,7 +1780,7 @@ static void madeira_pt_commit(id<MTLCommandBuffer> cb) {
+       g_pt_render_n++;
+       g_pt_vtx += v;
+       g_pt_frag += f;
+-      madeira_pt_add_locked(&m, v, f);
++      madeira_pt_add_locked(&m, v, f, &g_pt_geo[slot]);
+     }
+     madeira_pt_report_locked();
+     os_unfair_lock_unlock(&g_pt_agg_lock);
+@@ -1160,6 +2024,7 @@ CREATES(_MTLDevice_newBuffer)(void *obj) {
+   struct WMTBufferInfo *info = params->info.ptr;
+   id<MTLBuffer> buffer;
+   if (info->memory.ptr) {
++    atomic_fetch_add(&g_nocopy_made, 1);
+     buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
+                                        length:info->length
+                                       options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)
+@@ -1177,11 +2042,13 @@ CREATES(_MTLDevice_newBuffer)(void *obj) {
+                 ((uintptr_t)info->memory.ptr & 16383) ? "no" : "yes");
+     }
+   } else {
+-    buffer = [device newBufferWithLength:info->length options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)];
++    buffer = madeira_small_buffer(device, info->length, madeira_cpu_cache_mode((MTLResourceOptions)info->options));
++    if (!buffer) buffer = [device newBufferWithLength:info->length options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)];
+     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+   }
+   params->ret = (obj_handle_t)buffer;
+   info->gpu_address = [buffer gpuAddress];
++  madeira_shape_buffer(buffer); madeira_points_buffer(buffer);
+   if (wmt_stale_probe_on()) wmt_freed_set((uintptr_t)buffer, 0);   /* ml1156: a new buffer at a recycled address is alive */
+   return STATUS_SUCCESS;
+ }
+@@ -1585,8 +2452,10 @@ CREATES(_MTLDevice_newTexture)(void *obj) {
+   }
+ 
+   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
++  { extern _Atomic int g_madeira_hitch_tex; atomic_fetch_add(&g_madeira_hitch_tex, 1); }
+   params->ret = (obj_handle_t)ret;
+   info->gpu_resource_id = [ret gpuResourceID]._impl;
++  madeira_ground_texture(ret);
+   info->mach_port = 0;
+ 
+   [desc release];
+@@ -1623,6 +2492,7 @@ CREATES(_MTLBuffer_newTexture)(void *obj) {
+   id<MTLTexture> ret = [buffer newTextureWithDescriptor:desc offset:params->offset bytesPerRow:params->bytes_per_row];
+   params->ret = (obj_handle_t)ret;
+   info->gpu_resource_id = [ret gpuResourceID]._impl;
++  madeira_ground_texture(ret);
+   info->mach_port = 0;
+ 
+   [desc release];
+@@ -1670,6 +2540,7 @@ CREATES(_MTLTexture_newTextureView)(void *obj) {
+                             swizzle:to_metal_swizzle(params->swizzle, params->format)];
+   params->ret = (obj_handle_t)ret;
+   params->gpu_resource_id = [ret gpuResourceID]._impl;
++  madeira_ground_texture(ret);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1723,7 +2594,9 @@ CREATES(_MTLDevice_newLibrary)(void *obj) {
+   }
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   NSError *err = NULL;
++  { extern _Atomic int g_madeira_hitch_lib; extern _Atomic long long g_madeira_hitch_lib_ns; uint64_t h0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
++    atomic_fetch_add(&g_madeira_hitch_lib, 1); atomic_fetch_add(&g_madeira_hitch_lib_ns, (long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - h0)); }
+   params->ret_error = (obj_handle_t)[err retain];
+   return STATUS_SUCCESS;
+ }
+@@ -2215,6 +3088,7 @@ static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int
+ 
+ static NTSTATUS
+ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
++  MADEIRA_PSO_TIMER;
+   struct unixcall_mtldevice_newcomputepso *params = obj;
+   if (wmtr_enabled()) {
+     uint8_t buf[sizeof(struct rm_wmt_info) + sizeof(struct WMTComputePipelineInfo)];
+@@ -2263,6 +3137,7 @@ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
+         (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+     if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 1);
+   }
++  madeira_pso_name((id)params->ret_pso, descriptor.computeFunction);
+   [madeira_arch release];
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+@@ -2494,6 +3369,7 @@ MTLMeshRenderPipelineDescriptor ()
+ 
+ static NTSTATUS
+ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
++  MADEIRA_PSO_TIMER;
+   struct unixcall_mtldevice_newrenderpso *params = obj;
+   if (wmtr_enabled()) {
+     /* The WHOLE descriptor crosses: eight colour attachments, blend factors,
+@@ -2757,6 +3633,7 @@ static int madeira_null_fs_fix(id<MTLDevice> dev, MTLMeshRenderPipelineDescripto
+ 
+ static NTSTATUS
+ CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
++  MADEIRA_PSO_TIMER;
+   struct unixcall_mtldevice_newmeshrenderpso *params = obj;
+   if (wmtr_enabled()) {
+     /* The whole descriptor crosses, as the render one does: object/mesh/fragment
+@@ -3393,8 +4270,9 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
+   MTLSize threadgroup_size = {0, 0, 0};
+   BOOL nil_pso = NO; /* [nil-pso-skip] only ever YES with the switch on */
++  int no_compute = atomic_load_explicit(&g_blank, memory_order_relaxed);
+   while (next) {
+-    if (nil_pso && wmt_compute_cmd_is_dispatch(next->type)) {
++    if ((nil_pso || no_compute) && wmt_compute_cmd_is_dispatch(next->type) && (nil_pso || blank_compute(next))) {
+       next = next->next.ptr;
+       continue;
+     }
+@@ -3404,18 +4282,21 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+       break;
+     case WMTComputeCommandDispatch: {
+       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
++      madeira_pt_dispatch(body->size.width, body->size.height, body->size.depth, threadgroup_size.width, threadgroup_size.height, threadgroup_size.depth);
+       [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
+               threadsPerThreadgroup:threadgroup_size];
+       break;
+     }
+     case WMTComputeCommandDispatchThreads: {
+       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
++      madeira_pt_dispatch(body->size.width, body->size.height, body->size.depth, threadgroup_size.width, threadgroup_size.height, threadgroup_size.depth);
+       [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
+           threadsPerThreadgroup:threadgroup_size];
+       break;
+     }
+     case WMTComputeCommandDispatchIndirect: {
+       struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
++      madeira_pt_dispatch(0, 0, 0, threadgroup_size.width, threadgroup_size.height, threadgroup_size.depth);
+       [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                                  indirectBufferOffset:body->indirect_args_offset
+                                 threadsPerThreadgroup:threadgroup_size];
+@@ -3436,6 +4317,11 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+       threadgroup_size.width = body->threadgroup_size.width;
+       threadgroup_size.height = body->threadgroup_size.height;
+       threadgroup_size.depth = body->threadgroup_size.depth;
++      if (t_pt_comp && body->pso) {
++        NSString *nm = objc_getAssociatedObject((id)body->pso, &g_pso_name_key);
++        snprintf(t_pt_name, sizeof t_pt_name, "%.11s", nm ? nm.UTF8String : "?");
++        nil_pso = madeira_pt_skip(t_pt_name) ? YES : NO;
++      }
+       break;
+     }
+     case WMTComputeCommandSetBuffer: {
+@@ -3575,8 +4461,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+   wmt_census_batch(next, 0);
+   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+   BOOL nil_pso = NO; /* [nil-pso-skip] only ever YES with the switch on */
++  int blank = atomic_load_explicit(&g_blank, memory_order_relaxed), no_draw = blank && blank_draw(), no_pixels = (blank == BL_PIXELS || (blank == BL_GPIXELS && t_pass_colors >= 3)) && !nil_pso;
++  int no_part = blank >= BL_GINDIRECT && blank <= BL_GCOPIES && t_pass_colors >= 3;
++  if (no_pixels) [encoder setScissorRect:(MTLScissorRect){0, 0, 1, 1}];      /* the corners are still worked out, nothing is filled in */
+   while (next) {
+-    if (nil_pso && wmt_render_cmd_is_draw(next->type)) {
++    if (no_part && blank_part(next)) { next = next->next.ptr; continue; }
++    if ((nil_pso || no_draw || (no_pixels && (next->type == WMTRenderCommandSetScissorRect || next->type == WMTRenderCommandSetScissorRects))) && (no_pixels || wmt_render_cmd_is_draw(next->type))) {
+       next = next->next.ptr;
+       continue;
+     }
+@@ -3597,11 +4487,15 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandSetVertexBuffer: {
+       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
+       wmt_stale_check(body->buffer, "render setVertexBuffer");
++      if (body->index == 2) { t_vb_table = (id<MTLBuffer>)body->buffer; t_vb_off = body->offset; }
++      if (body->index == 1) { t_vt_table = (id<MTLBuffer>)body->buffer; t_vt_off = body->offset; }
+       [encoder setVertexBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+       break;
+     }
+     case WMTRenderCommandSetVertexBufferOffset: {
+       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
++      if (body->index == 2) t_vb_off = body->offset;
++      if (body->index == 1) t_vt_off = body->offset;
+       [encoder setVertexBufferOffset:body->offset atIndex:body->index];
+       break;
+     }
+@@ -3740,6 +4634,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandDraw: {
+       struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
+       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
++      madeira_pt_draw(body->vertex_count, body->instance_count);
+       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
+                   vertexStart:body->vertex_start
+                   vertexCount:body->vertex_count
+@@ -3750,6 +4645,45 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandDrawIndexed: {
+       struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
+       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
++      struct madeira_ground *ground = body->index_count == GROUND_N && body->index_type == WMTIndexTypeUInt32 && body->primitive_type == WMTPrimitiveTypeTriangle && !madeira_ab(AB_GROUND)
++                                          ? madeira_ground_for((id<MTLBuffer>)body->index_buffer, body->index_buffer_offset) : NULL;
++      struct madeira_patch *fitted = ground && !madeira_ab(AB_GROUND_PLAIN) ? madeira_patch_for(ground) : NULL;
++      uint32_t lighter = 0; uint64_t light_at = 0; g_ms_counted = 0;
++      id<MTLBuffer> shape = !ground && body->primitive_type == WMTPrimitiveTypeTriangle && !body->base_vertex && body->index_buffer
++                                ? madeira_shape_for((id<MTLBuffer>)body->index_buffer, body->index_buffer_offset, body->index_count, body->index_type == WMTIndexTypeUInt32, body->instance_count, &lighter, &light_at, encoder) : nil;
++      madeira_probe((id<MTLBuffer>)body->index_buffer, body->index_buffer_offset, body->index_count, body->index_type, body->instance_count, body->base_vertex);
++      int why = t_ms_why;
++      madeira_top(body->index_count, fitted ? fitted->count : ground ? ground->count : shape ? lighter : body->index_count, body->instance_count);
++      madeira_pt_draw(fitted ? fitted->count : ground ? ground->count : shape ? lighter : body->index_count, body->instance_count);
++      if (t_sk && sk_draw(encoder, [(id<MTLBuffer>)body->index_buffer gpuAddress], body->index_buffer_offset, body->index_count, body->instance_count, fitted ? fitted->count : ground ? ground->count : shape ? lighter : body->index_count)) break;
++      if (g_mh_on > 0 && t_vis && (g_ms_counted || t_vis->n < MS_VIS)) {
++        if (!g_ms_counted) { t_vis->of[t_vis->n].s = NULL; t_vis->of[t_vis->n].body = NULL; [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_vis->n++ * 8]; g_ms_counted = 1; }
++        t_vis->of[t_vis->n - 1].key = madeira_draw_key(0, [(id<MTLBuffer>)body->index_buffer gpuAddress], body->index_buffer_offset, body->index_count, body->instance_count);
++      }
++      if (t_mh && t_mh->n < 4096) {
++        t_mh->list[t_mh->n] = body->index_count; t_mh->why[t_mh->n] = (uint8_t)why;
++        t_mh->key[t_mh->n] = madeira_draw_key(1, [(id<MTLBuffer>)body->index_buffer gpuAddress], body->index_buffer_offset, body->index_count, body->instance_count);
++        t_mh->corners[t_mh->n] = fitted ? fitted->count : ground ? ground->count : shape ? lighter : body->index_count; t_mh->copies[t_mh->n] = body->instance_count;
++        [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_mh->n++ * 8];
++      }
++      if (shape) {
++        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:lighter indexType:(MTLIndexType)body->index_type indexBuffer:shape
++                     indexBufferOffset:light_at instanceCount:body->instance_count baseVertex:0 baseInstance:body->base_instance];
++        if (g_ms_counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
++        break;
++      }
++      if (fitted) {
++        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:fitted->count indexType:MTLIndexTypeUInt32 indexBuffer:fitted->dst
++                     indexBufferOffset:0 instanceCount:body->instance_count baseVertex:body->base_vertex baseInstance:body->base_instance];
++        if (g_ms_counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
++        break;
++      }
++      if (ground) {
++        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:ground->count indexType:MTLIndexTypeUInt32 indexBuffer:ground->dst
++                     indexBufferOffset:0 instanceCount:body->instance_count baseVertex:body->base_vertex baseInstance:body->base_instance];
++        if (g_ms_counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
++        break;
++      }
+       wmt_stale_check(body->index_buffer, "draw index buffer");
+       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                           indexCount:body->index_count
+@@ -3759,11 +4693,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+                        instanceCount:body->instance_count
+                           baseVertex:body->base_vertex
+                         baseInstance:body->base_instance];
++      if (g_ms_counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+       break;
+     }
+     case WMTRenderCommandDrawIndirect: {
+       struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
+       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
++      if (t_pt_geo) t_pt_geo->indirect++;
+       wmt_stale_check(body->indirect_args_buffer, "draw indirect args");
+       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
+                 indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+@@ -3771,8 +4707,10 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       break;
+     }
+     case WMTRenderCommandDrawIndexedIndirect: {
++      if (t_mh) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
+       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
++      if (t_pt_geo) t_pt_geo->indirect++;
+       wmt_stale_check(body->index_buffer, "draw index buffer");
+       wmt_stale_check(body->indirect_args_buffer, "draw indirect args");
+       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+@@ -3789,6 +4727,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+        * converter's draw helpers set (see struct wmtcmd_render_draw_meshthreadgroups). */
+       if (body->reserved[1] == 0x7e55 && body->reserved[0])
+         [encoder setObjectThreadgroupMemoryLength:body->reserved[0] atIndex:0];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroups:MTLSizeMake(
+                                         body->threadgroup_per_grid.width, body->threadgroup_per_grid.height,
+                                         body->threadgroup_per_grid.depth
+@@ -3809,6 +4748,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       /* madeira-bcd: DXIL tessellation, indirect (same marker as the direct draw) */
+       if (body->reserved[1] == 0x7e55 && body->reserved[0])
+         [encoder setObjectThreadgroupMemoryLength:body->reserved[0] atIndex:0];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                                  indirectBufferOffset:body->indirect_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(
+@@ -3833,6 +4773,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandDXMTGeometryDraw: {
+       struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
+           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+@@ -3845,6 +4786,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+                         offset:body->index_buffer_offset
+                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
+           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+@@ -3856,6 +4798,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                         offset:body->indirect_args_offset
+                        atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
+                                  indirectBufferOffset:body->dispatch_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+@@ -3876,6 +4819,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                         offset:body->indirect_args_offset
+                        atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
+                                  indirectBufferOffset:body->dispatch_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+@@ -3888,6 +4832,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandDXMTTessellationMeshDraw: {
+       struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
+           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+@@ -3901,6 +4846,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+                         offset:body->index_buffer_offset
+                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
+           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+@@ -3913,6 +4859,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                         offset:body->indirect_args_offset
+                        atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
+                                  indirectBufferOffset:body->dispatch_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+@@ -3933,6 +4880,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                         offset:body->indirect_args_offset
+                        atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
++      if (t_pt_geo) t_pt_geo->mesh++;
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
+                                  indirectBufferOffset:body->dispatch_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+@@ -4103,14 +5051,151 @@ _MTLBuffer_didModifyRange(void *obj) {
+  * game's render loop is alive (continuous Presents → splash sustained via
+  * redraw) or wedged on first frame. Prints once per ~60 frames at ~1Hz. */
+ static _Atomic uint64_t g_madeira_present_count = 0;
++_Atomic int g_madeira_hitch_lib, g_madeira_hitch_tex; _Atomic long long g_madeira_hitch_lib_ns;
+ /* iOS-Madeira 2026-05-22: draw-call counter, sampled+reset on each present
+  * log line. Tells us if the game is issuing draws between Presents or
+  * presenting empty frames. Bumped in WMTRenderCommandDraw{,Indexed,Indirect,
+  * IndexedIndirect} cases of the render-command processor.
+  * Forward-declared near top of file; definition lives here. */
+ 
++/* What makes iOS slow the processor down? MADEIRA_BLANK=N: from N seconds after the first picture, nothing is drawn for 20 seconds, then
++ * all is drawn for 20 seconds, and so on, while the game itself goes on. Also logs how hot iOS says the phone is, every 10 seconds. */
++static void madeira_blank_present(void) {
++  static int from = -1; static uint64_t t0, said; static int was = -1, heat = -1;
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
++  if (from < 0) { const char *v = getenv("MADEIRA_BLANK"); from = v && *v ? atoi(v) : 0; t0 = now; }
++  if (from > 0 && now - t0 >= from * 1000ull) {
++    int b = !((now - t0 - from * 1000ull) / 20000 & 1);
++    if (b != was) { was = b; atomic_store(&g_blank, b ? BL_ALL : BL_NONE); fprintf(stderr, "[blank] %s\n", b ? "nothing is drawn" : "all is drawn"); }
++  }
++  if (now - said < 10000) return;
++  said = now; @autoreleasepool {
++    NSProcessInfo *p = [NSProcessInfo processInfo]; int h = (int)p.thermalState;
++    static const char *const name[] = {"cool", "warm", "hot", "critical"};
++    if (h != heat) { heat = h; fprintf(stderr, "[heat] iOS says the phone is %s, low power mode %s\n", name[h & 3], p.lowPowerModeEnabled ? "on" : "off"); }
++  }
++}
++
++static int blank_draw(void) {
++  int shadow = !t_pass_colors && t_pass_wide != 960;
++  switch (atomic_load_explicit(&g_blank, memory_order_relaxed)) {
++  case BL_ALL: return 1;
++  case BL_SHADOW: return shadow;
++  case BL_DEPTH: return !t_pass_colors && !shadow;
++  case BL_GBUFFER: return t_pass_colors >= 3;
++  case BL_COLOR: return t_pass_colors && t_pass_colors < 3;
++  }
++  return 0;
++}
++static int blank_compute(const void *command) {
++  int b = atomic_load_explicit(&g_blank, memory_order_relaxed);
++  if (b == BL_ALL || b == BL_COMPUTE) return 1;
++  if (b < BL_CSCREEN) return 0;
++  const struct wmtcmd_compute_dispatch *d = command; int direct = d->type == WMTComputeCommandDispatch || d->type == WMTComputeCommandDispatchThreads;
++  uint64_t n = direct ? d->size.width * d->size.height * d->size.depth : 0;
++  return b == (n >= 1000 ? BL_CSCREEN : n == 1 ? BL_CTINY : BL_COTHER);
++}
++
++/* One sort of shape of the main colour pass (only asked there). */
++static int blank_part(const void *command) {
++  const struct wmtcmd_render_draw_indexed *d = command;
++  switch (atomic_load_explicit(&g_blank, memory_order_relaxed)) {
++  case BL_GINDIRECT: return d->type == WMTRenderCommandDrawIndexedIndirect || d->type == WMTRenderCommandDrawIndirect;
++  case BL_GGROUND: return d->type == WMTRenderCommandDrawIndexed && d->index_count == GROUND_N;
++  case BL_GSINGLE: return d->type == WMTRenderCommandDrawIndexed && d->index_count != GROUND_N && d->instance_count == 1;
++  case BL_GCOPIES: return d->type == WMTRenderCommandDrawIndexed && d->index_count != GROUND_N && d->instance_count > 1;
++  }
++  return 0;
++}
++
++/* Which kind of drawing costs the power? MADEIRA_KINDS=N: from N seconds after the first picture, one kind at a time is left out for 9
++ * seconds (the first 3 not counted), with a turn of everything between any two, so that each is compared with its neighbours. */
++static void madeira_kinds_present(void) {
++  static const char *const name[] = {"everything drawn", "nothing drawn", "no shadow passes", "no depth passes", "no main colour pass", "no other colour passes", "no compute", "no pixels, corners only", "no screen-size compute", "no one-group compute", "no other compute",
++    "main: no indirect", "main: no ground", "main: no single shapes", "main: no repeated shapes", "main: no pixels"};
++  static const char *list;      /* MADEIRA_KINDS_LIST: which ones, as letters from a = nothing drawn */
++  static int from = -1, turn = -1, counting; static uint64_t t0, n, n0; static double at[4];
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; n++;
++  if (from < 0) { const char *v = getenv("MADEIRA_KINDS"); from = v && *v ? atoi(v) : 0; t0 = now; if (from) madeira_gpu_meter_enable(1); list = getenv("MADEIRA_KINDS_LIST"); if (!list || !*list) list = "abcdefg"; }
++  if (from <= 0 || now - t0 < from * 1000ull) return;
++  uint64_t in = now - t0 - from * 1000ull; int k = (int)(in / 9000), start = !counting && k == turn && in % 9000 >= 3000;
++  if (k == turn && !start) return;
++  struct rusage_info_v6 u; if (proc_pid_rusage(getpid(), 6, &u)) return;
++  double v[4] = {now / 1e3, madeira_gpu_meter_busy_seconds(), (double)u.ri_instructions, (double)u.ri_energy_nj};
++  if (start) { memcpy(at, v, sizeof at); n0 = n; counting = 1; return; }
++  double f = n - n0, s = v[0] - at[0];
++  if (counting && f > 5) fprintf(stderr, "[kinds] %-24s %5.1f fps, graphics %5.2f ms a frame, busy %3.0f%%, processor %.2f W, %4.0f M instructions a frame\n", name[atomic_load(&g_blank)],
++    f / s, (v[1] - at[1]) / f * 1e3, (v[1] - at[1]) / s * 100, (v[3] - at[3]) / 1e9 / s, (v[2] - at[2]) / f / 1e6);
++  counting = 0; turn = k; atomic_store(&g_blank, k & 1 ? 1 + (unsigned)(list[k / 2 % strlen(list)] - 'a') % (BL_KINDS - 1) : BL_NONE);
++}
++
++#include "madeira_cvars.h"
++/* MADEIRA_CVARS=name=value,...: set in the running game from 10 seconds after the first picture, and again every 2 seconds.
++ * MADEIRA_CVARS_TRY=name=value,name=value;name=value: groups to compare. From MADEIRA_CVARS_FROM seconds (110) on, one group at a time is
++ * set for 9 seconds (the first 3 not counted) and taken back for 9, so each is compared with the turns around it.
++ * MADEIRA_CVARS_DUMP=names,with,commas: what is in memory at each. */
++static void madeira_cvars_present(void) {
++  static int on = -1, said, turn = -1, counting, from; static uint64_t t0, again, n, n0; static const char *set, *try_; static double at[4]; static _Atomic int ready;
++  if (!on) return;
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; n++;
++  if (on < 0) {
++    const char *v = getenv("MADEIRA_CVARS_DUMP"); t0 = now;
++    set = getenv("MADEIRA_CVARS"); try_ = getenv("MADEIRA_CVARS_TRY"); const char *w = getenv("MADEIRA_CVARS_FROM"); from = w && *w ? atoi(w) : 110;
++    while (v && *v) { size_t k = strcspn(v, ","); mcv_add(v, k); v += k + (v[k] == ','); }
++    if (set) mcv_each(set, strlen(set), MCV_LEARN, 0);
++    if (try_) { mcv_each(try_, strlen(try_), MCV_LEARN, 0); madeira_gpu_meter_enable(1); }
++    on = g_mcv_n > 0; return;
++  }
++  if (!said && now - t0 >= 10000) {
++    said = 1;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ mcv_locate(); mcv_kinds(); if (getenv("MADEIRA_CVARS_DUMP")) mcv_dump(); if (set) mcv_each(set, strlen(set), MCV_SET, 1); atomic_store(&ready, 1); });
++  }
++  if (!atomic_load(&ready)) return;
++  if (set && now - again >= 2000) { again = now; mcv_each(set, strlen(set), MCV_SET, 0); }
++  if (!try_ || !*try_ || now - t0 < from * 1000ull) return;
++  uint64_t in = now - t0 - from * 1000ull; int k = (int)(in / 9000), start = !counting && k == turn && in % 9000 >= 3000;
++  if (k == turn && !start) return;
++  struct rusage_info_v6 u; if (proc_pid_rusage(getpid(), 6, &u)) return;
++  double v[4] = {now / 1e3, madeira_gpu_meter_busy_seconds(), (double)u.ri_instructions, (double)u.ri_energy_nj};
++  if (start) { memcpy(at, v, sizeof at); n0 = n; counting = 1; return; }
++  int groups = 1; for (const char *p = try_; *p; p++) groups += *p == ';';
++  const char *g[2] = {"", ""}; int len[2] = {0, 0};      /* the group of the turn that ends, and of the one that begins */
++  for (int q = 0; q < 2; q++) {
++    int t = q ? k : turn; if (t < 0 || !(t & 1)) continue;
++    const char *p = try_; for (int i = t / 2 % groups; i > 0; i--) p = strchr(p, ';') + 1;
++    g[q] = p; len[q] = (int)strcspn(p, ";");
++  }
++  double f = n - n0, s = v[0] - at[0];
++  if (counting && f > 5) fprintf(stderr, "[try] %-44.*s %5.1f fps, graphics %5.2f ms a frame, busy %3.0f%%, processor %.2f W, %4.0f M instructions a frame\n", len[0] ? len[0] : 6, len[0] ? g[0] : "normal",
++    f / s, (v[1] - at[1]) / f * 1e3, (v[1] - at[1]) / s * 100, (v[3] - at[3]) / 1e9 / s, (v[2] - at[2]) / f / 1e6);
++  if (len[0]) { mcv_each(g[0], len[0], MCV_BACK, 0); if (set) mcv_each(set, strlen(set), MCV_SET, 0); }
++  if (len[1]) mcv_each(g[1], len[1], MCV_SET, k / 2 < groups);
++  counting = 0; turn = k;
++}
++
+ static inline void madeira_log_present_cadence(const char *path, double after) {
++  madeira_cvars_present(); madeira_ab_present(); madeira_blank_present(); madeira_kinds_present();
+   uint64_t n = atomic_fetch_add_explicit(&g_madeira_present_count, 1, memory_order_relaxed) + 1;
++  /* Long frames: one line for every picture that took much longer than usual (MADEIRA_HITCH_MS, default 70; 0 = off),
++   * with what happened during it: new shaders and the time to build them, new textures, traps, waits on the Windows
++   * server, and bytes of code met that had no translation yet. */
++  {
++    static int lim = -1, fd = -2; static uint64_t last_ns, last_used; static int l_lib, l_tex, l_exc, l_rq; static long long l_libns, l_wait; static int l_pso; static long long l_psons;
++    if (lim < 0) { const char *e = getenv("MADEIRA_HITCH_MS"); lim = e ? atoi(e) : 70; }
++    if (lim > 0) {
++      extern volatile int ios_exc_msg_count, ios_srv_req_count; extern volatile long long ios_srv_wait_us;
++      if (fd == -2) { char path[1024]; snprintf(path, sizeof path, "%s/Documents/blocks.new", getenv("HOME")); fd = open(path, O_RDONLY); }
++      uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), used = 0; if (fd >= 0) pread(fd, &used, 8, 0);
++      int lib = atomic_load(&g_madeira_hitch_lib), tex = atomic_load(&g_madeira_hitch_tex), exc = ios_exc_msg_count, rq = ios_srv_req_count;
++      long long libns = atomic_load(&g_madeira_hitch_lib_ns), wait = ios_srv_wait_us;
++      int pso = atomic_load(&g_madeira_hitch_pso); long long psons = atomic_load(&g_madeira_hitch_pso_ns);
++      double ms = last_ns ? (now - last_ns) / 1e6 : 0;
++      if (ms >= lim)
++        dprintf(STDERR_FILENO, "[hitch] #%llu %.0f ms | pipelines %d (%.0f ms) | new shaders %d (%.0f ms) | new textures %d | traps %d | server waits %.0f ms, %d requests | new code %llu bytes\n",
++                (unsigned long long)n, ms, pso - l_pso, (psons - l_psons) / 1e6, lib - l_lib, (libns - l_libns) / 1e6, tex - l_tex, exc - l_exc, (wait - l_wait) / 1e3, rq - l_rq, (unsigned long long)(used - last_used));
++      last_ns = now; last_used = used; l_pso = pso; l_psons = psons; l_lib = lib; l_tex = tex; l_exc = exc; l_rq = rq; l_libns = libns; l_wait = wait;
++    }
++  }
+   /* iOS-Madeira quiet mode: counter always ticks (FPS overlay reads it);
+    * only the log line is suppressed. At RAW rates this line fires 100+
+    * times/s — real I/O + heat. */
+@@ -4853,6 +5938,101 @@ static void madeira_fg_dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputeP
+   [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+ }
+ 
++/* aot/: goes over the generated picture. What stands still (text, buttons, bars) is taken from the real frame as it is, and where the motion
++ * found does not explain the two frames (a leg passing in front of grass) the real frame's piece is shown instead of a torn one. */
++static const char g_fg_clean_msl[] =
++  "#include <metal_stdlib>\nusing namespace metal;\n"
++  "kernel void fg_clean(texture2d<float, access::sample> cur [[texture(0)]], texture2d<float, access::sample> prev [[texture(1)]],\n"
++  "                     texture2d<float, access::sample> gen [[texture(2)]], texture2d<float, access::sample> flow [[texture(3)]],\n"
++  "                     texture2d<float, access::write> out [[texture(4)]], uint2 gid [[thread_position_in_grid]]) {\n"
++  "  constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
++  "  float2 size = float2(out.get_width(), out.get_height()), uv = (float2(gid) + 0.5) / size;\n"
++  "  float2 half_way = flow.sample(s, uv).rg * 4.0 / size;\n"      /* blocks of 8 pixels, half of the way */
++  "  float4 c = cur.sample(s, uv); float still = 0, wrong = 0;\n"
++  "  for (int y = -1; y <= 1; y++)\n"
++  "    for (int x = -1; x <= 1; x++) {\n"
++  "      float2 near = uv + float2(x, y) / size, wide = uv + float2(x, y) * 3.0 / size;\n"
++  "      float3 d = fabs(cur.sample(s, near).rgb - prev.sample(s, near).rgb);\n"
++  "      still += max3(d.r, d.g, d.b) < 0.02 ? 1.0 : 0.0;\n"
++  "      float3 e = fabs(cur.sample(s, wide - half_way).rgb - prev.sample(s, wide + half_way).rgb);\n"
++  "      wrong += max3(e.r, e.g, e.b);\n"
++  "    }\n"
++  "  float3 d = fabs(c.rgb - prev.sample(s, uv).rgb);\n"
++  "  float keep = max3(d.r, d.g, d.b) < 0.02 && still >= 4.0 ? 1.0 : smoothstep(0.10, 0.22, wrong / 9.0);\n"
++  "  out.write(mix(gen.sample(s, uv), c, keep), gid);\n"
++  "}\n";
++static id<MTLTexture> madeira_fg_clean(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> gen, id<MTLTexture> flow) {
++  static id<MTLComputePipelineState> k; static id<MTLTexture> out; static int on = -1;
++  if (on < 0) {
++    NSError *err = nil;
++    on = madeira_fgl_env_int("MADEIRA_FRAMEGEN_CLEAN", 1) > 0;
++    if (on) {
++      id<MTLLibrary> lib = [cb.device newLibraryWithSource:[NSString stringWithUTF8String:g_fg_clean_msl] options:nil error:&err];
++      id<MTLFunction> fn = [lib newFunctionWithName:@"fg_clean"];
++      if (fn) k = [cb.device newComputePipelineStateWithFunction:fn error:&err];
++      [fn release]; [lib release];
++    }
++    dprintf(STDERR_FILENO, "[framegen] cleaning of the generated pictures: %s\n", k ? "on" : on ? err.localizedDescription.UTF8String ?: "failed" : "off");
++  }
++  if (!k) return gen;
++  if (!out || out.width != gen.width || out.height != gen.height || out.pixelFormat != gen.pixelFormat) {
++    [out release]; out = madeira_fg_tex(cb.device, gen.pixelFormat, gen.width, gen.height, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++    if (!out) return gen;
++  }
++  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++  [enc setTexture:cur atIndex:0]; [enc setTexture:prev atIndex:1]; [enc setTexture:gen atIndex:2]; [enc setTexture:flow atIndex:3]; [enc setTexture:out atIndex:4];
++  madeira_fg_dispatch(enc, k, out.width, out.height);
++  [enc endEncoding];
++  return out;
++}
++
++/* aot/: MADEIRA_FRAMEGEN_EVEN=2. A game frame that holds two of the layer's three drawables makes the next one wait two refreshes for a free
++ * one, and the game stays at exactly 20 fps however little there is to draw. So the game's own drawable shows the generated picture, and a
++ * helper asks for the second one by itself, copies the real frame into it and shows that. The game's next request waits for the helper. */
++static int madeira_fg_even(void) {
++  static int even = -1;
++  if (even < 0) {
++    even = madeira_fgl_env_int("MADEIRA_FRAMEGEN_EVEN", 0);
++    if (even) dprintf(STDERR_FILENO, "[framegen] pictures one 60th of a second each%s\n", even == 2 ? ", the second one from a helper" : "");
++  }
++  return even;
++}
++static dispatch_semaphore_t g_fg_helper_done;
++static int g_fg_helper_busy;   /* encode thread only */
++static _Atomic unsigned long long g_fg_helper_shown, g_fg_helper_none, g_fg_helper_late;
++static void madeira_fg_helper_wait(void) {
++  if (!g_fg_helper_busy) return;
++  g_fg_helper_busy = 0;
++  if (dispatch_semaphore_wait(g_fg_helper_done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC))) atomic_fetch_add(&g_fg_helper_late, 1);
++}
++static void madeira_fg_helper_show(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MTLTexture> real) {
++  static dispatch_queue_t q;
++  id<MTLCommandQueue> cq = cb.commandQueue;
++  dispatch_semaphore_t done = dispatch_semaphore_create(0);   /* one for each frame: a late helper must not end a later wait */
++  if (!q) q = dispatch_queue_create("madeira.framegen", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++  if (g_fg_helper_done) dispatch_release(g_fg_helper_done);
++  g_fg_helper_done = done; g_fg_helper_busy = 1;
++  [cb addScheduledHandler:^(id<MTLCommandBuffer> c) {   /* after the frame that writes the picture is on the same queue */
++    (void)c;
++    dispatch_async(q, ^{
++      @autoreleasepool {
++        id<CAMetalDrawable> d = [layer nextDrawable];
++        if (d && d.texture.width == real.width && d.texture.height == real.height) {
++          id<MTLCommandBuffer> b = [cq commandBuffer];
++          id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
++          [blit copyFromTexture:real toTexture:d.texture];
++          [blit endEncoding];
++          madeira_screen_fx(b, d);
++          [b presentDrawable:d afterMinimumDuration:1.0 / 60.0];
++          [b commit];
++          atomic_fetch_add(&g_fg_helper_shown, 1);
++        } else atomic_fetch_add(&g_fg_helper_none, 1);
++      }
++      dispatch_semaphore_signal(done);
++    });
++  }];
++}
++
+ /* Returns 1 when it presented (the generated frame, then the real one). */
+ static int madeira_fg_present_inner0(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {   /* madeira-bcd: frame generation, live control: called by madeira_fg_present_inner below */
+   static mach_timebase_info_data_t tb;
+@@ -4921,7 +6101,7 @@ static int madeira_fg_present_inner0(id<MTLCommandBuffer> cb, id<CAMetalDrawable
+     return 0;
+   }
+ 
+-  id<CAMetalDrawable> extra = nil;
++  id<CAMetalDrawable> extra = nil; id<MTLTexture> shown = nil;
+   if (@available(iOS 26.0, macOS 26.0, *)) {
+     id<MTLFXFrameInterpolator> fi = (id<MTLFXFrameInterpolator>)g_fg.interp;
+     float mvs = madeira_fg_envf("MADEIRA_FRAMEGEN_MVSCALE", 1.0f);
+@@ -4941,7 +6121,8 @@ static int madeira_fg_present_inner0(id<MTLCommandBuffer> cb, id<CAMetalDrawable
+     fi.shouldResetHistory = g_fg.generated == 0 || g_fgl.reset_history;   /* madeira-bcd: frame generation, live control: after another size's set */
+     g_fgl.reset_history = 0;
+     [fi encodeToCommandBuffer:cb];
+-    extra = madeira_fgl_measuring() ? nil : [(CAMetalLayer *)drawable.layer nextDrawable];   /* madeira-bcd: frame generation, live control: measure only */
++    shown = madeira_fg_even() == 2 ? madeira_fg_clean(cb, g_fg.hist[ni], g_fg.hist[g_fg.cur], g_fg.out, g_fg.flow) : g_fg.out;
++    extra = madeira_fgl_measuring() ? nil : madeira_fg_even() == 2 ? drawable : [(CAMetalLayer *)drawable.layer nextDrawable];   /* madeira-bcd: frame generation, live control: measure only */
+   }
+   g_fg.cur = ni;
+   g_fg.frames++;
+@@ -4951,13 +6132,30 @@ static int madeira_fg_present_inner0(id<MTLCommandBuffer> cb, id<CAMetalDrawable
+   }
+   {
+     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+-    [blit copyFromTexture:g_fg.out toTexture:extra.texture];
++    [blit copyFromTexture:shown toTexture:extra.texture];
+     [blit endEncoding];
+   }
++  if (madeira_fg_even() == 2) {
++    madeira_screen_fx(cb, drawable);
++    [cb presentDrawable:drawable afterMinimumDuration:1.0 / 60.0];
++    madeira_fg_helper_show(cb, (CAMetalLayer *)drawable.layer, g_fg.hist[ni]);
++    g_fg.generated++;
++    if (g_fg.generated == 1 || (g_fg.generated % 600) == 0)
++      dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames, helper showed %llu, no drawable %llu, late %llu, game frame %.1f ms\n", g_fg.generated,
++              g_fg.frames, atomic_load(&g_fg_helper_shown), atomic_load(&g_fg_helper_none), atomic_load(&g_fg_helper_late), g_fg.dt * 1000.0);
++    return 1;
++  }
+   madeira_screen_fx(cb, extra); madeira_screen_fx(cb, drawable);   /* screen-fx: on both pictures, after the history took the clean one */
+   madeira_fgl_track(extra); madeira_fgl_track(drawable);   /* madeira-bcd: frame generation, live control: both are on their way to the screen */
++  /* aot/: MADEIRA_FRAMEGEN_EVEN=1 shows each of the two for one 60th of a second; =2 see madeira_fg_even */
++  int even = madeira_fg_even();
++  if (even) {
++    [cb presentDrawable:extra afterMinimumDuration:1.0 / 60.0];
++    [cb presentDrawable:drawable afterMinimumDuration:1.0 / 60.0];
++  } else {
+   [cb presentDrawable:extra];
+   [cb presentDrawable:drawable atTime:CACurrentMediaTime() + g_fg.dt * 0.5];
++  }
+   g_fg.generated++;
+   if (g_fg.generated == 1 || (g_fg.generated % 600) == 0)
+     dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames (no drawable %llu), game frame %.1f ms\n",
+@@ -5580,6 +6778,7 @@ _MetalLayer_nextDrawable(void *obj) {
+    * its full 1s timeout — the observed ~1 present/s black-screen pacing. */
+   struct timespec t0, t1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
++  madeira_fg_helper_wait();   /* aot/: the second picture of the last frame goes first */
+   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+@@ -7535,6 +8734,7 @@ CREATES(_MTLDevice_newSharedTexture)(void *obj) {
+     extract_texture_descriptor(ret, info);
+     params->ret = (obj_handle_t)ret;
+     info->gpu_resource_id = [ret gpuResourceID]._impl;
++    madeira_ground_texture(ret);
+     [handle release];
+   } else {
+     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+@@ -7542,6 +8742,7 @@ CREATES(_MTLDevice_newSharedTexture)(void *obj) {
+     id<MTLTexture> ret = [device newSharedTextureWithDescriptor:desc];
+     params->ret = (obj_handle_t)ret;
+     info->gpu_resource_id = [ret gpuResourceID]._impl;
++    madeira_ground_texture(ret);
+ #if TARGET_OS_IOS
+     /* An iOS app cannot bootstrap-register the port, so the caller could only
+      * fail the creation (Crysis Remastered then crashed on the views it never
+@@ -8104,6 +9305,7 @@ CREATES(_MTLHeap_newBuffer)(void *obj) {
+ 
+   params->ret = (obj_handle_t)buffer;
+   info->gpu_address = [buffer gpuAddress];
++  madeira_shape_buffer(buffer); madeira_points_buffer(buffer);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -8138,6 +9340,7 @@ CREATES(_MTLHeap_newTexture)(void *obj) {
+     ret = [heap newTextureWithDescriptor:desc offset:params->offset];
+   params->ret = (obj_handle_t)ret;
+   info->gpu_resource_id = [ret gpuResourceID]._impl;
++  madeira_ground_texture(ret);
+   info->mach_port = 0;
+ 
+   [desc release];
+@@ -9800,6 +11003,7 @@ _MTLHeap_newTextureAtOffset(void *obj) {
+     id<MTLTexture> t = [(id<MTLHeap>)params->heap newTextureWithDescriptor:desc offset:params->offset];
+     params->ret = (obj_handle_t)t;
+     info->gpu_resource_id = t ? [t gpuResourceID]._impl : 0;
++    madeira_ground_texture(t);
+     info->mach_port = 0;
+     [desc release];
+   }
+@@ -9847,6 +11051,7 @@ _MTLHeap_newBufferAtOffset(void *obj) {
+     if (wmt_stale_probe_on()) wmt_freed_set((uintptr_t)b, 0);   /* ml1156 */
+     info->memory.ptr = (b && [b storageMode] != MTLStorageModePrivate) ? [b contents] : NULL;
+     info->gpu_address = b ? [b gpuAddress] : 0;
++    madeira_shape_buffer(b); madeira_points_buffer(b);
+   }
+   return STATUS_SUCCESS;
+ }
+diff --git a/src/winemetal/unix/madeira_cvars.h b/src/winemetal/unix/madeira_cvars.h
+new file mode 100644
+index 0000000..eea3cde
+--- /dev/null
++++ b/src/winemetal/unix/madeira_cvars.h
+@@ -0,0 +1,123 @@
++/* The game's own graphics settings ("console variables"), read and changed while it runs. Palworld overrides some lines of Engine.ini
++ * (r.ScreenPercentage among them), so the file alone cannot set them. The settings live in a table of the game's memory: name (pointer,
++ * length, room) followed by a pointer to the setting. This looks the names up once, by reading memory through the kernel (so a page that
++ * goes away meanwhile is an error, not a crash). Only settings are touched, no code. */
++#ifndef MADEIRA_CVARS_H
++#define MADEIRA_CVARS_H
++#include <mach/mach.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifndef MCV_READ
++extern kern_return_t mach_vm_read_overwrite(vm_map_t, uint64_t, uint64_t, uint64_t, uint64_t *);
++extern kern_return_t mach_vm_write(vm_map_t, uint64_t, vm_offset_t, mach_msg_type_number_t);
++extern kern_return_t mach_vm_region(vm_map_t, uint64_t *, uint64_t *, vm_region_flavor_t, vm_region_info_t, mach_msg_type_number_t *, mach_port_t *);
++#endif
++#define MCV_MAX 64
++#define MCV_HITS 512
++struct mcv { char name[80]; uint16_t wide[80]; uint32_t len; uint64_t object, at[3]; uint32_t was; int kind, held; };      /* kind: 1 whole number, 2 fraction, 3 yes or no; at: where the value is kept */
++struct mcv_hit { uint64_t at; int which; };
++static struct mcv g_mcv[MCV_MAX]; static int g_mcv_n;
++static int mcv_get(uint64_t at, void *to, uint64_t n) { uint64_t got = 0; return mach_vm_read_overwrite(mach_task_self(), at, n, (uint64_t)(uintptr_t)to, &got) == KERN_SUCCESS && got == n; }
++static int mcv_add(const char *name, size_t n) {
++  for (int i = 0; i < g_mcv_n; i++) if (strlen(g_mcv[i].name) == n && !strncmp(g_mcv[i].name, name, n)) return i;
++  if (g_mcv_n == MCV_MAX || n < 4 || n > 78) return -1;
++  struct mcv *c = &g_mcv[g_mcv_n]; memset(c, 0, sizeof *c); memcpy(c->name, name, n); c->len = (uint32_t)n;
++  for (size_t i = 0; i < n; i++) c->wide[i] = (uint8_t)name[i];
++  return g_mcv_n++;
++}
++/* Calls f for every piece of ordinary readable and writable memory. */
++static uint64_t mcv_walk(void (*f)(uint64_t at, const uint8_t *p, uint64_t n, void *x), void *x) {
++  enum { CHUNK = 1 << 20, OVER = 256 }; uint8_t *buf = malloc(CHUNK + OVER); uint64_t at = 0x10000, total = 0;
++  while (buf) {
++    uint64_t size = 0; vm_region_extended_info_data_t i; mach_msg_type_number_t c = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t o = MACH_PORT_NULL;
++    if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&i, &c, &o) != KERN_SUCCESS) break;
++    if ((i.protection & 3) == 3 && i.pages_resident + i.pages_swapped_out && size < 8ull << 30)
++      for (uint64_t k = 0; k < size; k += CHUNK) {
++        uint64_t n = size - k < CHUNK ? size - k : CHUNK, m = size - k < CHUNK + OVER ? size - k : CHUNK + OVER;
++        if (!mcv_get(at + k, buf, m)) continue;
++        memset(buf + m, 0, CHUNK + OVER - m); f(at + k, buf, n, x); total += n;
++      }
++    at += size;
++  }
++  free(buf); return total;
++}
++struct mcv_find { struct mcv_hit hit[MCV_HITS]; int n; };
++static void mcv_names(uint64_t at, const uint8_t *p, uint64_t n, void *x) {
++  struct mcv_find *f = x;
++  for (uint64_t k = 0; k + 8 <= n; k += 8) {
++    uint64_t w; memcpy(&w, p + k, 8); if (w & 0xff80ff80ff80ff80ull || !w) continue;
++    for (int i = 0; i < g_mcv_n; i++) if (!memcmp(&w, g_mcv[i].wide, 8) && !memcmp(p + k, g_mcv[i].wide, g_mcv[i].len * 2 + 2) && f->n < MCV_HITS) { f->hit[f->n].at = at + k; f->hit[f->n++].which = i; }
++  }
++}
++static void mcv_links(uint64_t at, const uint8_t *p, uint64_t n, void *x) {
++  struct mcv_find *f = x; uint64_t lo = ~0ull, hi = 0; (void)at;
++  for (int i = 0; i < f->n; i++) { if (f->hit[i].at < lo) lo = f->hit[i].at; if (f->hit[i].at > hi) hi = f->hit[i].at; }
++  for (uint64_t k = 0; k + 8 <= n; k += 8) {
++    uint64_t w; memcpy(&w, p + k, 8); if (w < lo || w > hi) continue;
++    for (int i = 0; i < f->n; i++) if (w == f->hit[i].at) {
++      struct mcv *c = &g_mcv[f->hit[i].which]; uint32_t len, room; uint64_t obj, vt;
++      memcpy(&len, p + k + 8, 4); memcpy(&room, p + k + 12, 4); memcpy(&obj, p + k + 16, 8);
++      if (len != c->len + 1 || room < len || room > 4096 || obj < 0x10000 || obj & 7 || c->object) continue;
++      if (mcv_get(obj, &vt, 8) && vt >= 0x140000000ull && vt < 0x150000000ull) c->object = obj;      /* its first word points into the game */
++    }
++  }
++}
++static void mcv_locate(void) {
++  static struct mcv_find f; f.n = 0; uint64_t a = mcv_walk(mcv_names, &f); if (f.n) mcv_walk(mcv_links, &f);
++  int got = 0; for (int i = 0; i < g_mcv_n; i++) got += g_mcv[i].object != 0;
++  fprintf(stderr, "[cvars] looked through %llu MB: %d copies of the names, %d of %d settings found\n", (unsigned long long)(a >> 20), f.n, got, g_mcv_n);
++}
++/* What sort of setting it is follows from the first word of its object (this build of the game only; anything else is left alone):
++ * the value itself twice at 0x48 (for the game's and the drawing thread), or the address of a variable and a copy at 0x50. */
++static void mcv_kinds(void) {
++  for (int i = 0; i < g_mcv_n; i++) {
++    struct mcv *c = &g_mcv[i]; uint64_t w[11]; c->kind = 0;
++    if (!c->object || !mcv_get(c->object, w, sizeof w)) continue;
++    int own = 1;
++    switch (w[0]) {
++    case 0x147565248ull: c->kind = 1; break;
++    case 0x147565308ull: c->kind = 2; break;
++    case 0x147565188ull: c->kind = 3; break;
++    case 0x147565548ull: c->kind = 1; own = 0; break;
++    case 0x147565488ull: c->kind = 3; own = 0; break;   /* a yes/no kept in a variable of the game */
++    case 0x147565608ull: c->kind = 2; own = 0; break;
++    default: continue;
++    }
++    int z = c->kind == 3 ? 1 : 4;
++    c->at[0] = own ? c->object + 0x48 : w[9]; c->at[1] = own ? c->object + 0x48 + z : c->object + 0x50; c->at[2] = own ? 0 : c->object + 0x50 + z;
++    c->was = 0; if (!mcv_get(c->at[0], &c->was, z)) c->kind = 0;
++  }
++}
++static void mcv_put(struct mcv *c, uint32_t v) {
++  for (int k = 0; k < 2 && c->kind; k++) mach_vm_write(mach_task_self(), c->at[k], (vm_offset_t)&v, c->kind == 3 ? 1 : 4);
++}
++static double mcv_value(const struct mcv *c, uint32_t v) { float f; memcpy(&f, &v, 4); return c->kind == 2 ? f : (double)(int32_t)v; }
++static uint32_t mcv_bits(const struct mcv *c, double x) { float f = (float)x; uint32_t v; memcpy(&v, &f, 4); return c->kind == 2 ? v : c->kind == 3 ? x != 0 : (uint32_t)(int32_t)x; }
++/* "name=value,name=value": learn the names, or set them, or put back what was there. */
++enum { MCV_LEARN, MCV_SET, MCV_BACK };
++static void mcv_each(const char *v, size_t len, int what, int tell) {
++  const char *end = v + len;
++  while (v < end) {
++    size_t n = strcspn(v, ",;"); if (v + n > end) n = (size_t)(end - v);
++    const char *eq = memchr(v, '=', n);
++    if (eq) {
++      int i = mcv_add(v, (size_t)(eq - v));
++      if (i >= 0 && what != MCV_LEARN) {
++        struct mcv *c = &g_mcv[i]; uint32_t x = what == MCV_SET ? mcv_bits(c, atof(eq + 1)) : c->was;
++        if (tell) fprintf(stderr, c->kind ? "[cvars] %s: %g -> %g\n" : "[cvars] %s: not found or of an unknown sort, left alone\n", c->name, mcv_value(c, c->was), mcv_value(c, x));
++        mcv_put(c, x);
++      }
++    }
++    v += n + 1;
++  }
++}
++static void mcv_dump(void) {
++  for (int i = 0; i < g_mcv_n; i++) {
++    uint32_t w[48]; if (!g_mcv[i].object || !mcv_get(g_mcv[i].object, w, sizeof w)) { fprintf(stderr, "[cvars] %s: not found\n", g_mcv[i].name); continue; }
++    char s[900]; int n = 0; for (int k = 0; k < 48; k++) n += snprintf(s + n, sizeof s - n, "%s%x", k ? " " : "", w[k]);
++    fprintf(stderr, "[cvars] %s: %s\n", g_mcv[i].name, s);
++  }
++}
++#endif
+diff --git a/src/winemetal/unix/madeira_ground.h b/src/winemetal/unix/madeira_ground.h
+new file mode 100644
+index 0000000..f499529
+--- /dev/null
++++ b/src/winemetal/unix/madeira_ground.h
+@@ -0,0 +1,74 @@
++/* The corner list of a landscape patch, fitted to its heights: 2 x 2 parts of 255 x 255 squares, whose corners (256 x 256 a part)
++ * are numbered row by row from base[part]. Flat ground is drawn in blocks of 15 x 15 or 3 x 3 squares, and every square is kept where
++ * a block would be more than `limit` off anywhere. A block's outline takes in every corner its neighbours use, and a part's
++ * outline every corner there is, so nothing opens up between blocks, parts or patches.
++ * h: heights, 512 a row, parts side by side. out: room for 4 * 255 * 255 * 6. Returns the number of corners. */
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#define MG_V 256
++static int mg_flat(const uint16_t *h, int x, int y, int s, float limit) {
++  float a = h[y * 512 + x], b = h[y * 512 + x + s], c = h[(y + s) * 512 + x], d = h[(y + s) * 512 + x + s];
++  for (int j = 0; j <= s; j++) for (int i = 0; i <= s; i++) {
++    float u = (float)i / s, v = (float)j / s, e = u >= v ? a + u * (b - a) + v * (d - b) : a + v * (c - a) + u * (d - c);
++    e -= h[(y + j) * 512 + x + i];
++    if (e > limit || e < -limit) return 0;
++  }
++  return 1;
++}
++static uint32_t madeira_ground_fit(const uint16_t *heights, const uint32_t *base, float limit, uint32_t *out) {
++  uint32_t n = 0; uint8_t *size = malloc(MG_V * MG_V), *used = malloc(MG_V * MG_V);     /* size: of the block starting here */
++  if (size && used) for (int part = 0; part < 4; part++) {
++    const uint16_t *h = heights + (part >> 1) * MG_V * 512 + (part & 1) * MG_V;
++    memset(size, 0, MG_V * MG_V); memset(used, 0, MG_V * MG_V);
++#define BLOCK(px, py, s) do { size[(py) * MG_V + (px)] = (s); used[(py) * MG_V + (px)] = used[(py) * MG_V + (px) + (s)] = used[((py) + (s)) * MG_V + (px)] = used[((py) + (s)) * MG_V + (px) + (s)] = 1; } while (0)
++    for (int y = 0; y < 255; y += 15) for (int x = 0; x < 255; x += 15) {
++      if (mg_flat(h, x, y, 15, limit)) { BLOCK(x, y, 15); continue; }
++      for (int j = y; j < y + 15; j += 3) for (int i = x; i < x + 15; i += 3) {
++        if (mg_flat(h, i, j, 3, limit)) { BLOCK(i, j, 3); continue; }
++        for (int b = j; b < j + 3; b++) for (int a = i; a < i + 3; a++) BLOCK(a, b, 1);
++      }
++    }
++#undef BLOCK
++    for (int i = 0; i < MG_V; i++) used[i] = used[255 * MG_V + i] = used[i * MG_V] = used[i * MG_V + 255] = 1;
++    for (int y = 0; y < 255; y++) for (int x = 0; x < 255; x++) {
++      int s = size[y * MG_V + x], m = 0; uint32_t p[60], o = base[part];
++      if (!s) continue;
++      /* the outline in the original direction: (0,0) -> (0,1) -> (1,1) -> (1,0) */
++#define POINT(px, py) do { uint32_t q = (uint32_t)((py) * MG_V + (px)); if (used[q]) p[m++] = o + q; } while (0)
++      for (int i = 0; i < s; i++) POINT(x, y + i);
++      for (int i = 0; i < s; i++) POINT(x + i, y + s);
++      for (int i = 0; i < s; i++) POINT(x + s, y + s - i);
++      for (int i = 0; i < s; i++) POINT(x + s - i, y);
++#undef POINT
++      if (m == 4) { const uint32_t t[6] = {p[0], p[2], p[3], p[0], p[1], p[2]}; memcpy(out + n, t, sizeof t); n += 6; continue; }
++      uint32_t mid = o + (uint32_t)((y + s / 2) * MG_V + x + s / 2);
++      for (int i = 0; i < m; i++) { out[n++] = mid; out[n++] = p[i]; out[n++] = p[(i + 1) % m]; }
++    }
++  }
++  free(size); free(used);
++  return n;
++}
++/* Neighbouring parts repeat the corners along their shared edge, so heights that are laid out as expected agree there. */
++static int madeira_ground_heights_ok(const uint16_t *h) {
++  int same = 0;
++  for (int i = 0; i < 512; i++) same += (h[i * 512 + 255] == h[i * 512 + 256]) + (h[255 * 512 + i] == h[256 * 512 + i]);
++  return same >= 1000;
++}
++/* The same with far fewer corners: a close fit in squares first, then madeira_simplify.h joins triangles wherever the land allows it.
++ * One square is taken to be 128 height steps wide. Corners on the patch's outline are repeated behind the others, which tells the
++ * simplifier that something else meets them, so they stay. Needs parts that agree exactly along their edges. */
++static uint32_t madeira_ground_fit_free(const uint16_t *h, const uint32_t *base, float limit, uint32_t *out) {
++  for (int i = 0; i < 512; i++) if (h[i * 512 + 255] != h[i * 512 + 256] || h[255 * 512 + i] != h[256 * 512 + i]) return 0;
++  for (uint32_t p = 0; p < 4; p++) if (base[p] != p << 16) return 0;
++  uint32_t n = madeira_ground_fit(h, base, limit / 4, out), vc = 4 << 16; float (*P)[3] = malloc((vc + 2100) * 12ull);
++  if (!P || !n) { free(P); return 0; }
++  for (uint32_t v = 0; v < 4u << 16; v++) {
++    uint32_t p = v >> 16, x = v & 255, y = v >> 8 & 255;
++    P[v][0] = ((p & 1) * 255 + x) * 128; P[v][1] = ((p >> 1) * 255 + y) * 128; P[v][2] = h[((p >> 1) * 256 + y) * 512 + (p & 1) * 256 + x];
++  }
++  for (uint32_t v = 0; v < 4u << 16; v++) if (P[v][0] == 0 || P[v][1] == 0 || P[v][0] == 510 * 128 || P[v][1] == 510 * 128) { if (vc >= (4u << 16) + 2100) { free(P); return 0; } memcpy(P[vc++], P[v], 12); }
++  n = madeira_simplify(out, n, (const uint8_t *)P, 12, vc, limit);
++  free(P);
++  return n;
++}
+diff --git a/src/winemetal/unix/madeira_levels.h b/src/winemetal/unix/madeira_levels.h
+new file mode 100644
+index 0000000..8963136
+--- /dev/null
++++ b/src/winemetal/unix/madeira_levels.h
+@@ -0,0 +1,31 @@
++/* Lighter lists for one list of triangles: up to 4, each allowed to move four times as far. Plain C, tested on the Mac.
++ * t (n corners) is used up. Returns the lists one after another (free it), or NULL; *total is their length. */
++struct mp_levels { uint32_t count[4], at[4]; float err[4], area, size; };
++static uint32_t *madeira_levels(uint32_t *t, uint32_t n, const uint8_t *pos, uint32_t vc, float share, float most, struct mp_levels *o, uint32_t *total) {
++  float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY}, size = 0; double area = 0;
++  memset(o, 0, sizeof *o); *total = 0; n -= n % 3;
++  for (uint32_t i = 0; i < n; i++) {
++    if (t[i] >= vc) return NULL;
++    for (int k = 0; k < 3; k++) { float x = ((const float *)(pos + 12ull * t[i]))[k]; if (!isfinite(x)) return NULL; if (x < lo[k]) lo[k] = x; if (x > hi[k]) hi[k] = x; }
++  }
++  for (int k = 0; k < 3; k++) size += (hi[k] - lo[k]) * (hi[k] - lo[k]);
++  size = sqrtf(size);
++  for (uint32_t i = 0; i + 2 < n; i += 3) {
++    double N[3]; ms_cross((const float *)(pos + 12ull * t[i]), (const float *)(pos + 12ull * t[i + 1]), (const float *)(pos + 12ull * t[i + 2]), N);
++    area += sqrt(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]) / 2;
++  }
++  o->area = (float)area; o->size = size;
++  if (!(size > 0) || !(area > 0)) return NULL;
++  float limit = fminf(size * share, fmaxf(most, 0.05f * size / sqrtf(n / 3.0f)));
++  uint32_t *all = malloc(n * 16ull), last = n;
++  for (int k = 0; all && k < 4; k++, limit *= 4) {
++    if (limit > size * 0.04f) limit = size * 0.04f;
++    uint32_t c = madeira_simplify(t, last, pos, 12, vc, limit);
++    if (!c) break;
++    last = c; o->err[k] = limit;
++    if (c >= (k && o->count[k - 1] ? o->count[k - 1] : n) * 0.9f) { if (k) { o->count[k] = o->count[k - 1]; o->at[k] = o->at[k - 1]; } continue; }
++    o->count[k] = c; o->at[k] = *total; memcpy(all + *total, t, c * 4ull); *total += c;
++  }
++  if (!*total) { free(all); return NULL; }
++  return all;
++}
+diff --git a/src/winemetal/unix/madeira_order.h b/src/winemetal/unix/madeira_order.h
+new file mode 100644
+index 0000000..366e276
+--- /dev/null
++++ b/src/winemetal/unix/madeira_order.h
+@@ -0,0 +1,39 @@
++/* Puts the triangles of a list in an order in which the graphics chip can use a corner it has just worked out again (Sander, Nehab and
++ * Barczak, "Fast triangle reordering for vertex locality", 2007). The triangles and their winding stay the same. Plain C. */
++static float madeira_order_cost(const uint32_t *idx, uint32_t n, uint32_t size) {      /* corners worked out per triangle, with a queue of `size` */
++  uint32_t q[64], at = 0, miss = 0; for (uint32_t i = 0; i < size; i++) q[i] = ~0u;
++  for (uint32_t i = 0; i < n; i++) { uint32_t k = 0; while (k < size && q[k] != idx[i]) k++; if (k == size) { q[at] = idx[i]; at = (at + 1) % size; miss++; } }
++  return n ? miss / (n / 3.0f) : 0;
++}
++static int madeira_order(uint32_t *idx, uint32_t n, uint32_t vc, uint32_t size) {
++  uint32_t nt = n / 3; if (nt < 2 || n % 3) return 0;
++  uint32_t *off = calloc(vc + 2ull, 4), *adj = malloc(n * 4ull), *live = calloc(vc + 1ull, 4), *when = calloc(vc + 1ull, 4), *dead = malloc(n * 4ull), *out = malloc(n * 4ull); uint8_t *done = calloc(nt, 1);
++  int ok = off && adj && live && when && dead && out && done;
++  if (ok) for (uint32_t i = 0; i < n; i++) if (idx[i] >= vc) { ok = 0; break; }
++  if (ok) {
++    for (uint32_t i = 0; i < n; i++) live[idx[i]]++;
++    for (uint32_t v = 0; v < vc; v++) off[v + 1] = off[v] + live[v];
++    for (uint32_t i = 0; i < n; i++) adj[off[idx[i]]++] = i / 3;
++    for (uint32_t v = vc; v; v--) off[v] = off[v - 1];
++    off[0] = 0;
++    uint32_t now = size + 1, nd = 0, o = 0, next = 0; uint32_t f = idx[0];
++    while (f != ~0u) {
++      uint32_t first = o;
++      for (uint32_t k = off[f]; k < off[f + 1]; k++) {
++        uint32_t t = adj[k]; if (done[t]) continue;
++        done[t] = 1;
++        for (int j = 0; j < 3; j++) { uint32_t v = idx[3 * t + j]; out[o++] = v; dead[nd++] = v; live[v]--; if (now - when[v] > size) when[v] = now++; }
++      }
++      /* next: a corner of what was just drawn that will still be remembered after its own triangles */
++      uint32_t best = ~0u; int32_t bp = -1;
++      for (uint32_t i = first; i < o; i++) { uint32_t v = out[i]; if (!live[v]) continue; int32_t p = 0; if (now - when[v] + 2 * live[v] <= size) p = (int32_t)(now - when[v]); if (p > bp) { bp = p; best = v; } }
++      while (best == ~0u && nd) { uint32_t v = dead[--nd]; if (live[v]) best = v; }
++      while (best == ~0u && next < n) { uint32_t v = idx[next++]; if (live[v]) best = v; }
++      f = best;
++    }
++    ok = o == n;
++    if (ok && madeira_order_cost(out, n, size) < madeira_order_cost(idx, n, size)) memcpy(idx, out, n * 4ull);
++  }
++  free(off); free(adj); free(live); free(when); free(dead); free(out); free(done);
++  return ok;
++}
+diff --git a/src/winemetal/unix/madeira_pals.h b/src/winemetal/unix/madeira_pals.h
+new file mode 100644
+index 0000000..4bd6e89
+--- /dev/null
++++ b/src/winemetal/unix/madeira_pals.h
+@@ -0,0 +1,126 @@
++/* ---- Lighter pals. A moving body's points are worked out by the graphics chip into memory only it can read, so the shapes above cannot
++ * see them. The points of one body are copied back once, and all bodies with the same triangle list share the lighter lists made from
++ * them. Each body (known by where its points are) has its own detail level, from the pixels it covered a moment ago.
++ * MADEIRA_PALS: 0 = off. Everything here runs under g_ms_lock. */
++#include "madeira_levels.h"
++#define MP_BUFS 8192
++#define MP_KINDS 512
++#define MP_BODIES 4096
++struct mp_buf { uint64_t addr, len, id; id<MTLBuffer> buf; };
++struct mp_kind { uint64_t ib, off, last; uint32_t n, seen, ix[8]; uint8_t used, wide, state; struct mp_levels lv; id<MTLBuffer> dst; };      /* state: 1 being made, 2 ready, 3 cannot */
++struct mp_body { uint64_t addr, last; struct mp_kind *kind; uint64_t kib, koff; uint32_t kn, serial, buf; uint64_t bufid; float px; uint8_t level, hold, depth, color, off, hid; uint32_t lit; };
++static struct mp_buf *g_mp_bufs; static struct mp_kind *g_mp_kinds; static struct mp_body *g_mp_bodies;
++static unsigned g_mp_top; static id<MTLCommandQueue> g_mp_queue; static uint32_t g_mp_said[6];
++static int mp_on(void) {
++  static int on = -1;
++  if (on < 0) { const char *v = getenv("MADEIRA_PALS"); on = !(v && *v == '0'); g_mp_bufs = calloc(MP_BUFS, sizeof *g_mp_bufs); g_mp_kinds = calloc(MP_KINDS, sizeof *g_mp_kinds); g_mp_bodies = calloc(MP_BODIES, sizeof *g_mp_bodies); fprintf(stderr, "[pals] lighter bodies %s\n", on ? "on" : "off"); }
++  return on;
++}
++@interface MadeiraPointsGone : NSObject { @public uint32_t at; uint64_t ident; } @end
++@implementation MadeiraPointsGone
++- (void)dealloc {
++  os_unfair_lock_lock(&g_ms_lock);
++  if (g_mp_bufs[at].id == ident) memset(&g_mp_bufs[at], 0, sizeof *g_mp_bufs);
++  os_unfair_lock_unlock(&g_ms_lock);
++  [super dealloc];
++}
++@end
++static char g_mp_key;
++static void madeira_points_buffer(id<MTLBuffer> buf) {
++  if (!buf || buf.storageMode != MTLStorageModePrivate || buf.length < 6000 || !ms_on() ) return;
++  uint64_t ident = 0; uint32_t at = 0, addr_ok = buf.gpuAddress != 0;
++  if (!addr_ok) return;
++  os_unfair_lock_lock(&g_ms_lock);
++  if (mp_on()) {
++    for (at = 0; at < MP_BUFS && g_mp_bufs[at].id; at++) ;
++    if (at < MP_BUFS) { struct mp_buf *b = &g_mp_bufs[at]; b->addr = buf.gpuAddress; b->len = buf.length; b->buf = buf; b->id = ident = g_ms_next++; if (at >= g_mp_top) g_mp_top = at + 1; }
++    else if (!g_mp_said[0]++) fprintf(stderr, "[pals] more than %d buffers\n", MP_BUFS);
++  }
++  os_unfair_lock_unlock(&g_ms_lock);
++  if (!ident) return;
++  MadeiraPointsGone *g = [MadeiraPointsGone new]; g->at = at; g->ident = ident; objc_setAssociatedObject(buf, &g_mp_key, g, OBJC_ASSOCIATION_RETAIN); [g release];
++}
++static void mp_drop(id<MTLBuffer> b) { if (b) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), g_ms_queue, ^{ [b release]; }); }
++/* Background: the points have arrived. */
++static void mp_make(struct mp_kind *k, uint64_t ibid, uint64_t off, uint32_t n, int wide, uint32_t *t, id<MTLBuffer> copy, uint32_t vc) {
++  struct mp_levels lv; uint32_t total = 0; uint32_t *all = madeira_levels(t, n, copy.contents, vc, g_ms_error, g_ms_max, &lv, &total); id<MTLBuffer> dst = nil;
++  if (all) for (int j = 0; j < 4; j++) if (lv.count[j] && (!j || !lv.count[j - 1] || lv.at[j] != lv.at[j - 1])) madeira_tidy(all + lv.at[j], lv.count[j], vc);
++  if (all) {
++    dst = [copy.device newBufferWithLength:total * (wide ? 4ull : 2ull) options:MTLResourceStorageModeShared];
++    if (dst) { if (wide) memcpy(dst.contents, all, total * 4ull); else for (uint32_t i = 0; i < total; i++) ((uint16_t *)dst.contents)[i] = (uint16_t)all[i]; }
++  }
++  fprintf(stderr, "[pals] %u -> %u %u %u %u corners, size %.0f, movement %.2f %.2f %.2f %.2f, %u points\n", n, lv.count[0], lv.count[1], lv.count[2], lv.count[3], lv.size, lv.err[0], lv.err[1], lv.err[2], lv.err[3], vc);
++  free(all); free(t); [copy release];
++  os_unfair_lock_lock(&g_ms_lock);
++  if (k->used && k->ib == ibid && k->off == off && k->n == n) { if (dst) { k->lv = lv; k->dst = dst; dst = nil; k->state = 2; } else k->state = 3; }
++  os_unfair_lock_unlock(&g_ms_lock);
++  [dst release];
++}
++/* The list to draw, or nil to draw it as it is. Encoding thread, lock held, xb is the triangle list's buffer. */
++static id<MTLBuffer> madeira_pal_for(const struct madeira_vb *v, struct ms_buf *xb, uint64_t off, uint32_t n, int wide, uint32_t *count, uint64_t *at, id<MTLRenderCommandEncoder> enc) {
++  if (!mp_on() || !v->len) return nil;
++  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  struct mp_body *b = NULL, *old = NULL;
++  for (uint32_t h = ms_slot(v->addr, xb->id, off ^ (uint64_t)n << 32), k = 0; k < 16; k++) {
++    struct mp_body *q = &g_mp_bodies[(h + k) % MP_BODIES];
++    if (q->addr == v->addr && q->kib == xb->id && q->koff == off && q->kn == n) { b = q; break; }
++    if (!old || q->last < old->last) old = q;
++  }
++  if (!b || g_mp_bufs[b->buf].id != b->bufid) {      /* new here, or its memory was given to something else */
++    uint32_t i; for (i = 0; i < g_mp_top; i++) if (g_mp_bufs[i].id && v->addr >= g_mp_bufs[i].addr && v->addr + v->len <= g_mp_bufs[i].addr + g_mp_bufs[i].len) break;
++    if (i == g_mp_top) return nil;
++    if (!b) b = old;
++    memset(b, 0, sizeof *b); b->addr = v->addr; b->kib = xb->id; b->koff = off; b->kn = n; b->buf = i; b->bufid = g_mp_bufs[i].id; b->px = -1;
++  }
++  b->last = now; t_ms_why = W_WAITING;
++  struct mp_kind *k = b->kind && b->kind->used && b->kind->ib == xb->id && b->kind->off == off && b->kind->n == n ? b->kind : NULL;
++  if (!k) {
++    struct mp_kind *spare = NULL;
++    for (int i = 0; i < MP_KINDS; i++) {
++      struct mp_kind *q = &g_mp_kinds[i];
++      if (q->used && q->ib == xb->id && q->off == off && q->n == n) { k = q; break; }
++      if (q->state != 1 && (!q->used || now - q->last > 30000000000ull) && (!spare || q->last < spare->last)) spare = q;
++    }
++    if (!k) { if (!spare) return nil; k = spare; mp_drop(k->dst); memset(k, 0, sizeof *k); k->used = 1; k->ib = xb->id; k->off = off; k->n = n; k->wide = wide; }
++    b->kind = k;
++  }
++  k->last = now;
++  const uint8_t *in = xb->mem + off;
++  int same = 1; for (int j = 0; j < 8; j++) { uint32_t p = (uint32_t)((uint64_t)n * (2 * j + 1) / 16), x = wide ? ((const uint32_t *)in)[p] : ((const uint16_t *)in)[p]; if (!k->seen) k->ix[j] = x; else if (k->ix[j] != x) same = 0; }
++  if (!same) { t_ms_why = W_CHANGED; if (k->state != 1) { mp_drop(k->dst); k->used = 0; k->dst = nil; k->state = 0; k->seen = 0; } return nil; }
++  k->seen++;
++  if (t_pass_colors) b->color = 1; else if (t_vis) b->depth = 1;
++  /* both a depth and a colour drawing of the very same body and list: then all passes can change together */
++  if (!(b->depth && b->color)) { t_ms_why = W_NOT_READY; return nil; }
++  if (!k->state && k->seen >= 60) {
++    uint32_t vc = v->len / 12, *t = malloc(n * 4ull); int ok = t && vc;
++    if (ok) for (uint32_t i = 0; i < n; i++) { t[i] = wide ? ((const uint32_t *)in)[i] : ((const uint16_t *)in)[i]; if (t[i] >= vc) ok = 0; }
++    if (!ok || v->len > 24u << 20) { free(t); k->state = 3; fprintf(stderr, "[pals] %u corners: the list does not fit %u points\n", n, vc); return nil; }
++    k->state = 1;
++    id<MTLBuffer> src = g_mp_bufs[b->buf].buf, copy = [src.device newBufferWithLength:vc * 12ull options:MTLResourceStorageModeShared];
++    if (!g_mp_queue) g_mp_queue = [src.device newCommandQueue];
++    id<MTLCommandBuffer> cb = [g_mp_queue commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++    [e copyFromBuffer:src sourceOffset:v->addr - g_mp_bufs[b->buf].addr toBuffer:copy destinationOffset:0 size:vc * 12ull]; [e endEncoding];
++    uint64_t ibid = xb->id;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; dispatch_async(g_ms_queue, ^{ mp_make(k, ibid, off, n, wide, t, copy, vc); }); }];
++    [cb commit]; return nil;
++  }
++  if (k->state != 2) { if (k->state == 3) t_ms_why = W_NO_SHAPE; return nil; }
++  if (!t_pass_colors && b->serial != g_ms_serial) {      /* once per frame, before its first depth drawing */
++    b->serial = g_ms_serial; b->off = madeira_ab(AB_PALS);
++    int want = 0; float per = b->px >= 0 && b->px < 0.3f * g_ms_screen ? 3 * sqrtf(b->px / (k->lv.area / 4)) : INFINITY;
++    while (want < MS_LEVELS && k->lv.err[want] > 0 && k->lv.err[want] * per <= g_ms_pixels) want++;
++    if (b->hid >= MS_HID && !madeira_ab(AB_HIDDEN)) { int w = MS_LEVELS; while (w > 1 && !k->lv.count[w - 1]) w--; if (w > want) want = b->level = w; }
++    if (want < b->level) { b->level = want; b->hold = 0; } else if (want > b->level) { if (++b->hold >= 10) { b->level++; b->hold = 0; } } else b->hold = 0;
++  }
++  id<MTLBuffer> ret = nil; t_ms_why = W_LEVEL;
++  if (b->level && k->lv.count[b->level - 1] && !b->off) { ret = k->dst; *count = k->lv.count[b->level - 1]; *at = (uint64_t)k->lv.at[b->level - 1] * (wide ? 4 : 2); t_ms_why = W_LIGHT; }
++  if (t_lit && t_lit->n < MS_VIS) {
++    t_lit->of[t_lit->n].s = NULL; t_lit->of[t_lit->n].body = b; t_lit->of[t_lit->n].vb = v->addr; [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_lit->n++ * 8]; g_ms_counted = 1;
++  }
++  if (t_vis && t_vis->n < MS_VIS) {
++    t_vis->of[t_vis->n].s = NULL; t_vis->of[t_vis->n].body = b; t_vis->of[t_vis->n].vb = v->addr;
++    [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:t_vis->n++ * 8]; g_ms_counted = 1;
++  }
++  return ret;
++}
+diff --git a/src/winemetal/unix/madeira_simplify.h b/src/winemetal/unix/madeira_simplify.h
+new file mode 100644
+index 0000000..2d70637
+--- /dev/null
++++ b/src/winemetal/unix/madeira_simplify.h
+@@ -0,0 +1,253 @@
++/* Fewer triangles for a triangle list, using only corners that already exist (so every other vertex
++ * stream stays valid). Edges are collapsed one end onto the other while the surface moves less than
++ * `limit` (in the shape's own units). Outer edges stay on their line, texture seams only slide along
++ * themselves, and points shared with corners outside the list (the next material) never move.
++ * Plain C, no Metal, so it can be tested on the Mac. */
++#include <math.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct { double a, b, c, d, e, f, g, h, i, j, w; } ms_quadric; /* xx xy xz yy yz zz x y z 1, weight */
++typedef struct { float err; uint32_t u, v; } ms_cand;
++
++static void ms_plane(ms_quadric *q, const double *n, double d, double w) {
++  q->a += w * n[0] * n[0]; q->b += w * n[0] * n[1]; q->c += w * n[0] * n[2]; q->d += w * n[1] * n[1]; q->e += w * n[1] * n[2];
++  q->f += w * n[2] * n[2]; q->g += w * n[0] * d; q->h += w * n[1] * d; q->i += w * n[2] * d; q->j += w * d * d; q->w += w;
++}
++static void ms_add(ms_quadric *q, const ms_quadric *r) { double *x = (double *)q; const double *y = (const double *)r; for (int k = 0; k < 11; k++) x[k] += y[k]; }
++static double ms_error(const ms_quadric *q, const float *p) {
++  double x = p[0], y = p[1], z = p[2];
++  double e = q->a * x * x + 2 * q->b * x * y + 2 * q->c * x * z + q->d * y * y + 2 * q->e * y * z + q->f * z * z + 2 * (q->g * x + q->h * y + q->i * z) + q->j;
++  return q->w > 0 ? fabs(e) / q->w : 0;
++}
++static void ms_cross(const float *a, const float *b, const float *c, double *n) {
++  double x1 = b[0] - a[0], y1 = b[1] - a[1], z1 = b[2] - a[2], x2 = c[0] - a[0], y2 = c[1] - a[1], z2 = c[2] - a[2];
++  n[0] = y1 * z2 - z1 * y2; n[1] = z1 * x2 - x1 * z2; n[2] = x1 * y2 - y1 * x2;
++}
++static int ms_cmp(const void *a, const void *b) {
++  const ms_cand *x = a, *y = b;
++  return x->err < y->err ? -1 : x->err > y->err ? 1 : x->u < y->u ? -1 : x->u > y->u ? 1 : x->v < y->v ? -1 : x->v > y->v;
++}
++static uint32_t ms_hash3(const uint32_t *p) { uint32_t h = p[0] * 73856093u ^ p[1] * 19349663u ^ p[2] * 83492791u; h ^= h >> 15; h *= 0x85ebca6bu; return h ^ h >> 13; }
++
++/* idx: n corners, replaced in place. pos: vcount points `stride` bytes apart. Returns the new corner count, 0 on failure. */
++static uint32_t madeira_simplify(uint32_t *idx, uint32_t n, const uint8_t *pos, uint32_t stride, uint32_t vcount, float limit) {
++  n -= n % 3;
++  uint32_t hs = 1; while (hs < vcount * 2) hs <<= 1;
++  uint32_t *pid = malloc(vcount * 4ull), *table = malloc(hs * 4ull), *off = malloc((vcount + 1) * 4ull), *adj = malloc(n * 4ull);
++  uint8_t *used = calloc(vcount, 1), *lock = calloc(vcount, 1), *touch = malloc(vcount), *border = calloc(vcount, 1);
++  float *P = malloc(vcount * 12ull);
++  ms_quadric *Q = calloc(vcount, sizeof *Q);
++  ms_cand *cand = malloc(n * 2ull * sizeof *cand);
++  uint32_t *to = malloc(vcount * 4ull), *wto = malloc(vcount * 4ull), out = 0;
++  if (!pid || !table || !off || !adj || !used || !lock || !touch || !border || !P || !Q || !cand || !to || !wto) goto done;
++  for (uint32_t i = 0; i < n; i++) { if (idx[i] >= vcount) goto done; used[idx[i]] = 1; }
++  memset(table, 255, hs * 4ull);
++  for (uint32_t v = 0; v < vcount; v++) {   /* pid = first corner at the same place */
++    memcpy(P + 3 * v, pos + (size_t)v * stride, 12);
++    for (int k = 0; k < 3; k++) { if (P[3 * v + k] == 0) P[3 * v + k] = 0; if (used[v] && !isfinite(P[3 * v + k])) goto done; }
++    uint32_t h = ms_hash3((uint32_t *)(P + 3 * v)) & (hs - 1);
++    while (table[h] != ~0u && memcmp(P + 3 * table[h], P + 3 * v, 12)) h = (h + 1) & (hs - 1);
++    if (table[h] == ~0u) table[h] = v;
++    pid[v] = table[h];
++  }
++  /* A place also used by corners outside this list belongs to a neighbouring part: keep it. */
++  for (uint32_t v = 0; v < vcount; v++) if (used[v]) touch[pid[v]] = 0;
++  for (uint32_t v = 0; v < vcount; v++) if (!used[v]) lock[pid[v]] = 1;
++  uint32_t m = 0;
++  for (uint32_t t = 0; t < n; t += 3) {
++    uint32_t a = pid[idx[t]], b = pid[idx[t + 1]], c = pid[idx[t + 2]];
++    if (a == b || b == c || a == c) continue;
++    uint32_t w[3] = {idx[t], idx[t + 1], idx[t + 2]}; memcpy(idx + m, w, 12); m += 3;
++    double N[3]; ms_cross(P + 3 * a, P + 3 * b, P + 3 * c, N);
++    double l = sqrt(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]); if (l <= 0) continue;
++    for (int k = 0; k < 3; k++) N[k] /= l;
++    double d = -(N[0] * P[3 * a] + N[1] * P[3 * a + 1] + N[2] * P[3 * a + 2]);
++    ms_plane(&Q[a], N, d, l); ms_plane(&Q[b], N, d, l); ms_plane(&Q[c], N, d, l);
++  }
++  n = m;
++  double lim2 = (double)limit * limit;
++#define EACH(p) for (uint32_t k_ = off[p]; k_ < off[(p) + 1]; k_++)
++  for (int pass = 0; pass < 40 && n; pass++) {
++    memset(off, 0, (vcount + 1) * 4ull);
++    for (uint32_t i = 0; i < n; i++) off[pid[idx[i]] + 1]++;
++    for (uint32_t v = 0; v < vcount; v++) off[v + 1] += off[v];
++    for (uint32_t i = 0; i < n; i++) adj[off[pid[idx[i]]]++] = i;      /* corner numbers */
++    for (uint32_t v = vcount; v; v--) off[v] = off[v - 1];
++    off[0] = 0;
++    memset(border, 0, vcount);
++    uint32_t nc = 0;
++    /* edge kinds: 1 inside, 2 outer edge, 3 more than two triangles */
++    for (uint32_t i = 0; i < n; i++) {
++      uint32_t t = i - i % 3, a = pid[idx[i]], j = t + (i + 1) % 3, b = pid[idx[j]];
++      int same = 0, back = 0; uint32_t other = 0;
++      EACH(a) { uint32_t c = adj[k_], s = c - c % 3; if (pid[idx[s + (c + 1) % 3]] == b) same++; if (pid[idx[s + (c + 2) % 3]] == b) { back++; other = c; } }
++      if (same > 1 || back > 1) lock[a] = lock[b] = 1;
++      int seam = 0;
++      if (!back) { border[a]++; border[b]++; }
++      else { uint32_t s = other - other % 3; seam = idx[other] != idx[i] || idx[s + (other + 2) % 3] != idx[j]; }
++      if (!pass && (!back || seam)) {   /* a wall standing on the edge keeps it on its line */
++        double N[3], E[3] = {P[3 * b] - P[3 * a], P[3 * b + 1] - P[3 * a + 1], P[3 * b + 2] - P[3 * a + 2]}, W[3];
++        ms_cross(P + 3 * pid[idx[t]], P + 3 * pid[idx[t + 1]], P + 3 * pid[idx[t + 2]], N);
++        W[0] = E[1] * N[2] - E[2] * N[1]; W[1] = E[2] * N[0] - E[0] * N[2]; W[2] = E[0] * N[1] - E[1] * N[0];
++        double l = sqrt(W[0] * W[0] + W[1] * W[1] + W[2] * W[2]), len2 = E[0] * E[0] + E[1] * E[1] + E[2] * E[2];
++        if (l > 0) {
++          for (int k = 0; k < 3; k++) W[k] /= l;
++          double d = -(W[0] * P[3 * a] + W[1] * P[3 * a + 1] + W[2] * P[3 * a + 2]), w = len2 * (back ? 1 : 4);
++          ms_plane(&Q[a], W, d, w); ms_plane(&Q[b], W, d, w);
++        }
++      }
++      if (back && a > b) continue;      /* once per edge */
++      cand[nc].u = a; cand[nc].v = b; cand[nc++].err = back ? 0 : 1;
++    }
++    uint32_t keep = 0;
++    for (uint32_t i = 0; i < nc; i++) {
++      uint32_t e[2] = {cand[i].u, cand[i].v}; int outer = cand[i].err != 0; double best = 1e300; uint32_t bu = 0, bv = 0;
++      for (int k = 0; k < 2; k++) {
++        uint32_t u = e[k], v = e[!k];
++        if (lock[u] || (border[u] && !outer) || border[u] > 2) continue;
++        ms_quadric q = Q[u]; ms_add(&q, &Q[v]);
++        double r = fmax(ms_error(&q, P + 3 * v), ms_error(&Q[u], P + 3 * v));
++        if (r < best) { best = r; bu = u; bv = v; }
++      }
++      if (best <= lim2) { cand[keep].u = bu; cand[keep].v = bv; cand[keep++].err = (float)best; }
++    }
++    qsort(cand, keep, sizeof *cand, ms_cmp);
++    memset(touch, 0, vcount);
++    for (uint32_t v = 0; v < vcount; v++) wto[v] = v;
++    uint32_t moved = 0;
++    for (uint32_t i = 0; i < keep; i++) {
++      uint32_t u = cand[i].u, v = cand[i].v; int ok = !touch[u] && !touch[v], shared = 0;
++      if (!ok) continue;
++      /* every corner at u needs a partner at v, met in a triangle on the edge between them */
++      EACH(u) {
++        uint32_t c = adj[k_], s = c - c % 3, x = idx[s + (c + 1) % 3], y = idx[s + (c + 2) % 3], w = pid[x] == v ? x : pid[y] == v ? y : ~0u;
++        if (w == ~0u) continue;
++        shared++;
++        if (wto[idx[c]] == idx[c]) wto[idx[c]] = w; else if (wto[idx[c]] != w) ok = 0;
++      }
++      if (!shared || shared > 2) ok = 0;
++      int common = 0;
++      EACH(u) {
++        if (!ok) break;
++        uint32_t c = adj[k_], s = c - c % 3, x = pid[idx[s + (c + 1) % 3]], y = pid[idx[s + (c + 2) % 3]];
++        if (wto[idx[c]] == idx[c]) { ok = 0; break; }
++        if (x == v || y == v) continue;
++        double A[3], B[3]; ms_cross(P + 3 * u, P + 3 * x, P + 3 * y, A); ms_cross(P + 3 * v, P + 3 * x, P + 3 * y, B);
++        double dot = A[0] * B[0] + A[1] * B[1] + A[2] * B[2], la = A[0] * A[0] + A[1] * A[1] + A[2] * A[2], lb = B[0] * B[0] + B[1] * B[1] + B[2] * B[2];
++        if (dot <= 0 || dot * dot < 0.25 * la * lb) ok = 0;    /* no triangle may turn more than 60 degrees */
++        for (uint32_t q = off[v]; q < off[v + 1]; q++) { uint32_t d = adj[q], r = d - d % 3; if (pid[idx[r + (d + 1) % 3]] == x) { common++; } }
++      }
++      /* the two ends may only share the neighbours of the edge itself, or the surface would fold */
++      if (ok && common > 2) ok = 0;
++      if (!ok) { EACH(u) wto[idx[adj[k_]]] = idx[adj[k_]]; continue; }
++      ms_add(&Q[v], &Q[u]); moved++;
++      EACH(u) { uint32_t s = adj[k_] - adj[k_] % 3; for (int k = 0; k < 3; k++) touch[pid[idx[s + k]]] = 1; }
++      EACH(v) { uint32_t s = adj[k_] - adj[k_] % 3; for (int k = 0; k < 3; k++) touch[pid[idx[s + k]]] = 1; }
++    }
++    if (!moved) break;
++    uint32_t w = 0, was = n;
++    for (uint32_t t = 0; t < n; t += 3) {
++      uint32_t a = wto[idx[t]], b = wto[idx[t + 1]], c = wto[idx[t + 2]];
++      if (pid[a] == pid[b] || pid[b] == pid[c] || pid[a] == pid[c]) continue;
++      idx[w] = a; idx[w + 1] = b; idx[w + 2] = c; w += 3;
++    }
++    n = w;
++    if (was - n < was / 200) break;
++  }
++  out = n;
++done:
++  free(pid); free(table); free(off); free(adj); free(used); free(lock); free(touch); free(border); free(P); free(Q); free(cand); free(to); free(wto);
++  return out;
++}
++/* The same number for two lists that hold the same triangles in any order, over any copies of the points. */
++static uint64_t madeira_shape_sum(const void *idx, int wide, uint32_t n, const uint8_t *pos, uint32_t stride, uint32_t vcount) {
++  uint64_t sum = 0;
++  for (uint32_t t = 0; t + 2 < n; t += 3) {
++    uint64_t h[3];
++    for (int k = 0; k < 3; k++) {
++      uint32_t v = wide ? ((const uint32_t *)idx)[t + k] : ((const uint16_t *)idx)[t + k], p[3];
++      if (v >= vcount) return 0;
++      memcpy(p, pos + (size_t)v * stride, 12); for (int j = 0; j < 3; j++) if (p[j] == 0x80000000u) p[j] = 0;
++      h[k] = (p[0] * 0x9E3779B97F4A7C15ull ^ p[1] * 0xC2B2AE3D27D4EB4Full ^ p[2] * 0x165667B19E3779F9ull); h[k] ^= h[k] >> 29; h[k] *= 0xBF58476D1CE4E5B9ull; h[k] ^= h[k] >> 32;
++    }
++    if (h[0] == h[1] || h[1] == h[2] || h[0] == h[2]) continue;
++    /* turned, not mirrored */
++    uint64_t r = h[0] * 3 + (h[1] ^ h[0] >> 7) * 5, s = h[1] * 3 + (h[2] ^ h[1] >> 7) * 5, q = h[2] * 3 + (h[0] ^ h[2] >> 7) * 5;
++    r *= 0x94D049BB133111EBull; s *= 0x94D049BB133111EBull; q *= 0x94D049BB133111EBull;
++    sum += (r ^ r >> 31) + (s ^ s >> 31) + (q ^ q >> 31);
++  }
++  return sum ? sum : 1;
++}
++
++/* Leaves are many small loose pieces, which have nothing to merge. This keeps a share of the pieces of at most 8
++ * triangles, and everything else. A piece is kept or dropped by where it is, so a smaller share is always part of a
++ * larger one. out: room for n. Returns the new corner count and the usual size of a piece, or 0 when the list is not
++ * mostly loose pieces. */
++static uint32_t ms_root(uint32_t *p, uint32_t i) { while (p[i] != i) i = p[i] = p[p[i]]; return i; }
++static uint32_t madeira_thin(const uint32_t *idx, uint32_t n, const uint8_t *pos, uint32_t stride, uint32_t vcount, float keep, uint32_t *out, float *piece) {
++  uint32_t tris = n / 3, cap = 64, points = 0, result = 0;
++  if (n < 300 || n % 3 || !vcount) return 0;
++  for (uint32_t i = 0; i < n; i++) if (idx[i] >= vcount) return 0;
++  while (cap < n * 2) cap *= 2;
++  uint32_t *tab = malloc(cap * 4ull), *id = malloc(n * 4ull), *up = malloc(n * 4ull), *many = calloc(n, 4), *seed = malloc(n * 4ull);
++  float *box = malloc(n * 24ull);
++  if (tab && id && up && many && seed && box) {
++    memset(tab, 0xff, cap * 4ull);
++    for (uint32_t i = 0; i < n; i++) {              /* the same place is the same point */
++      uint32_t p[3]; memcpy(p, pos + (uint64_t)stride * idx[i], 12);
++      uint32_t h = ms_hash3(p) & (cap - 1);
++      while (tab[h] != ~0u && memcmp(pos + (uint64_t)stride * idx[tab[h]], p, 12)) h = (h + 1) & (cap - 1);
++      if (tab[h] == ~0u) { tab[h] = i; id[i] = points; up[points] = points; seed[points] = ms_hash3(p); points++; } else id[i] = id[tab[h]];
++    }
++    for (uint32_t i = 0; i < n; i += 3) for (int k = 1; k < 3; k++) {
++      uint32_t a = ms_root(up, id[i]), b = ms_root(up, id[i + k]);
++      if (a != b) { up[b] = a; if (seed[b] < seed[a]) seed[a] = seed[b]; }     /* any order of triangles gives the same number */
++    }
++    for (uint32_t i = 0; i < n; i++) {
++      uint32_t r = ms_root(up, id[i]); float q[3], *b = box + 6ull * r; memcpy(q, pos + (uint64_t)stride * idx[i], 12);
++      if (!many[r]++) for (int k = 0; k < 3; k++) b[k] = b[k + 3] = q[k];
++      else for (int k = 0; k < 3; k++) { if (q[k] < b[k]) b[k] = q[k]; if (q[k] > b[k + 3]) b[k + 3] = q[k]; }
++    }
++    uint32_t loose = 0; double size = 0;
++    for (uint32_t i = 0; i < n; i += 3) {
++      uint32_t r = ms_root(up, id[i]); if (many[r] > 24) continue;
++      const float *b = box + 6ull * r; double d = 0; for (int k = 0; k < 3; k++) d += (double)(b[k + 3] - b[k]) * (b[k + 3] - b[k]);
++      loose++; size += sqrt(d);
++    }
++    if (loose >= tris / 2) {
++      *piece = (float)(size / loose);
++      uint32_t most = keep >= 1 ? ~0u : (uint32_t)(keep * 4294967295.0);
++      for (uint32_t i = 0; i < n; i += 3) {
++        uint32_t r = ms_root(up, id[i]), h = seed[r]; h ^= h >> 16; h *= 0x45d9f3bu; h ^= h >> 16; h *= 0x45d9f3bu; h ^= h >> 16;
++        if (many[r] <= 24 && h > most) continue;
++        memcpy(out + result, idx + i, 12); result += 3;
++      }
++    }
++  }
++  free(tab); free(id); free(up); free(many); free(seed); free(box);
++  return result;
++}
++
++/* What a list is made of, for the log: loose pieces, and the share of triangles in pieces of up to 2, 8, 32, 128 and more triangles. */
++static uint32_t madeira_pieces(const uint32_t *idx, uint32_t n, const uint8_t *pos, uint32_t stride, uint32_t vcount, float share[5]) {
++  uint32_t cap = 64, points = 0, pieces = 0; memset(share, 0, 5 * sizeof *share);
++  if (n < 3 || n % 3) return 0;
++  for (uint32_t i = 0; i < n; i++) if (idx[i] >= vcount) return 0;
++  while (cap < n * 2) cap *= 2;
++  uint32_t *tab = malloc(cap * 4ull), *id = malloc(n * 4ull), *up = malloc(n * 4ull), *many = calloc(n, 4);
++  if (tab && id && up && many) {
++    memset(tab, 0xff, cap * 4ull);
++    for (uint32_t i = 0; i < n; i++) {
++      uint32_t p[3]; memcpy(p, pos + (uint64_t)stride * idx[i], 12); uint32_t h = ms_hash3(p) & (cap - 1);
++      while (tab[h] != ~0u && memcmp(pos + (uint64_t)stride * idx[tab[h]], p, 12)) h = (h + 1) & (cap - 1);
++      if (tab[h] == ~0u) { tab[h] = i; id[i] = points; up[points] = points; points++; } else id[i] = id[tab[h]];
++    }
++    for (uint32_t i = 0; i < n; i += 3) for (int k = 1; k < 3; k++) up[ms_root(up, id[i + k])] = ms_root(up, id[i]);
++    for (uint32_t i = 0; i < n; i += 3) many[ms_root(up, id[i])]++;
++    for (uint32_t i = 0; i < points; i++) if (many[i]) { pieces++; share[many[i] <= 2 ? 0 : many[i] <= 8 ? 1 : many[i] <= 32 ? 2 : many[i] <= 128 ? 3 : 4] += many[i] * 3.0f / n; }
++  }
++  free(tab); free(id); free(up); free(many);
++  return pieces;
++}

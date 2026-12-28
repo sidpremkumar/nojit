@@ -1,0 +1,37 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index ca37b29f..77bd10a2 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3188,6 +3188,20 @@ static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T
+             status = STATUS_ACCESS_VIOLATION;
+             goto done;
+         }
++#ifdef _WIN64
++        /* iOS signed code: pages that share a 16 KB host page with signed code
++         * arrive relocated and are read-only. Such a page already holds addresses
++         * inside the loaded image; a page still to be done holds old-base ones. */
++        {
++            const USHORT first = *(const USHORT *)(rel + 1);
++            const char *val = *(const char **)((char *)get_rva( module, rel->VirtualAddress ) + (first & 0xfff));
++            if ((first >> 12) == IMAGE_REL_BASED_DIR64 && val >= (char *)module && val < (char *)module + len)
++            {
++                rel = (IMAGE_BASE_RELOCATION *)((char *)rel + rel->SizeOfBlock);
++                continue;
++            }
++        }
++#endif
+         rel = LdrProcessRelocationBlock( get_rva( module, rel->VirtualAddress ),
+                                          (rel->SizeOfBlock - sizeof(*rel)) / sizeof(USHORT),
+                                          (USHORT *)(rel + 1), delta );
+@@ -3206,7 +3220,10 @@ static NTSTATUS perform_relocations( void *module, IMAGE_NT_HEADERS *nt, SIZE_T
+                                 &size, protect_old[i], &protect_old[i] );
+     }
+ 
+-    if (reloc_imagebase_enabled())
++    /* iOS signed code: with 4 KB sections the header shares its 16 KB host page
++     * with code and can never be written; ImageBase then keeps the file's value. */
++    if (reloc_imagebase_enabled() &&
++        !((sec[0].Characteristics & IMAGE_SCN_MEM_EXECUTE) && sec[0].VirtualAddress < 0x4000))
+     {
+         void *addr = nt;
+         SIZE_T size = sizeof(*nt);

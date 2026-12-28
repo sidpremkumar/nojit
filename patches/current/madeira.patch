@@ -1,0 +1,515 @@
+diff --git a/app/Madeira/Winios/WiniosGL.m b/app/Madeira/Winios/WiniosGL.m
+index 7c917d9..7fb077e 100644
+--- a/app/Madeira/Winios/WiniosGL.m
++++ b/app/Madeira/Winios/WiniosGL.m
+@@ -365,7 +365,7 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
+     // the way DXMT applies it: the drawable is held for the frame time, and the
+     // layer's drawable pool then holds the game to the cap.
+     double minimum = gl_cap_frame_time();
+-    if (minimum > 0) [cb presentDrawable:drawable afterMinimumDuration:minimum];
++    if (minimum > 0) [(id)cb presentDrawable:drawable afterMinimumDuration:minimum];
+     else [cb presentDrawable:drawable];
+     [cb commit];
+     s->last = cb;
+diff --git a/build/ntdll-unix/loader_ios.c b/build/ntdll-unix/loader_ios.c
+index 545bcc6..9c2a02f 100644
+--- a/build/ntdll-unix/loader_ios.c
++++ b/build/ntdll-unix/loader_ios.c
+@@ -3616,7 +3616,7 @@ static void start_main_thread(void)
+ 
+         if (!ios_teb_tls_key_created)
+         {
+-            pthread_key_create(&ios_teb_tls_key, NULL);
++            { extern void signed_teb_key( pthread_key_t * ); signed_teb_key(&ios_teb_tls_key); }
+             ios_teb_tls_key_created = 1;
+         }
+ 
+diff --git a/build/ntdll-unix/signal_arm64_ios.c b/build/ntdll-unix/signal_arm64_ios.c
+index bc2b6c8..6de7143 100644
+--- a/build/ntdll-unix/signal_arm64_ios.c
++++ b/build/ntdll-unix/signal_arm64_ios.c
+@@ -16039,15 +16039,59 @@ static int ios_emulate_load_acq( ucontext_t *ctx, uint32_t insn, uintptr_t addr
+     return 0;
+ }
+ 
++/* AOT: code signed into the app (the Windows libraries and the translated program) cannot be
++ * rewritten by FEX either, so its unaligned accesses are done here too. The signed libraries'
++ * ranges are on the page the app fills in (aot/wine/signed.c). */
++static int ios_pc_in_signed( uint64_t pc )
++{
++    uint64_t head[5 + 16 * 4];
++    mach_vm_size_t got = 0;
++
++    if (pc >= 0x160000000ull && pc < 0x178000000ull) return 1;
++    if (mach_vm_read_overwrite( mach_task_self(), 0x1787fc000ull, sizeof(head), (mach_vm_address_t)head, &got ) != KERN_SUCCESS
++        || got != sizeof(head) || head[4] > 16)
++        return 0;
++    for (uint64_t i = 0; i < head[4]; i++)
++        if (pc - head[5 + i * 4 + 2] < head[5 + i * 4 + 3]) return 1;
++    return 0;
++}
++
++/* aot: each translated instruction that faulted is reported once ("[ua-site] library offset"), so
++ * the next build can sign it in the form FEX would have patched it to (aot/record.py). */
++static void ios_unaligned_site( uint64_t pc )
++{
++    static uint64_t seen[1 << 20];
++    uint64_t head[5 + 16 * 4];
++    mach_vm_size_t got = 0;
++    uint32_t at = (uint32_t)(pc >> 2) * 2654435761u;
++
++    for (int i = 0; i < 16; i++)
++    {
++        uint64_t *slot = &seen[(at + i) & ((1 << 20) - 1)], old = 0;
++        if (!__atomic_compare_exchange_n( slot, &old, pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++        {
++            if (old == pc) return;
++            continue;
++        }
++        if (mach_vm_read_overwrite( mach_task_self(), 0x1787fc000ull, sizeof(head), (mach_vm_address_t)head, &got )
++            != KERN_SUCCESS || got != sizeof(head) || head[4] > 16) return;
++        for (uint64_t n = 0; n < head[4]; n++)
++            if (pc - head[5 + n * 4 + 2] < head[5 + n * 4 + 3])
++                dprintf( 2, "[ua-site] %llu %llx\n", n, pc - head[5 + n * 4 + 2] );
++        return;
++    }
++}
++
+ static int ios_native_unaligned_emulate( ucontext_t *ctx, uint32_t insn, uintptr_t addr, uint64_t pc )
+ {
+     int done;
+ 
+-    if (!insn || !ios_pc_in_app_text( pc )) return 0;
++    if (!insn || (!ios_pc_in_app_text( pc ) && !ios_pc_in_signed( pc ))) return 0;
+     if ((insn & 0x3E000000) == 0x2C000000) return 0;   /* SIMD pairs: writeback forms, not ours */
+     __atomic_thread_fence( __ATOMIC_SEQ_CST );
+     done = ios_emulate_store_rel( ctx, insn, addr ) || ios_emulate_load_acq( ctx, insn, addr );
+     __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    if (done && ios_pc_in_signed( pc )) ios_unaligned_site( pc );
+     return done;
+ }
+ 
+@@ -18410,7 +18454,7 @@ void signal_init_process( TEB *teb )
+     /* Create TLS key for TEB storage (used by x18 binary patcher trampolines) */
+     if (!ios_teb_tls_key_created)
+     {
+-        pthread_key_create(&ios_teb_tls_key, NULL);
++        { extern void signed_teb_key( pthread_key_t * ); signed_teb_key(&ios_teb_tls_key); }
+         ios_teb_tls_key_created = 1;
+     }
+ #endif
+diff --git a/build/ntdll-unix/thread_ios.c b/build/ntdll-unix/thread_ios.c
+index ed86ff3..83c2873 100644
+--- a/build/ntdll-unix/thread_ios.c
++++ b/build/ntdll-unix/thread_ios.c
+@@ -1441,12 +1441,21 @@ static void ios_eco_prio_note( HANDLE handle, LONG priority )
+  * renamed to madeira_guest_qos_self below (build.sh compiles sync.c with
+  * -Dpthread_set_qos_class_self_np=madeira_guest_qos_self). Unset = nothing
+  * changes: madeira_guest_qos_self passes the class through untouched. */
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
+ #define TQ_MAX_RULES   32
+ #define TQ_MAX_THREADS 512
++/* MADEIRA_THREAD_QOS_B: a second set of rules for a comparison inside one run (MADEIRA_AB=threads): madeira_tq_side(1) uses it,
++ * madeira_tq_side(0) the first; every thread changes over at its next wait. */
++/* "realtime": a time-critical thread, as for audio: about 20 ms of work within every 33 ms. iOS drops a thread's class for good when it
++ * becomes one, so this cannot be switched back within a run. */
++#define TQ_REALTIME ((qos_class_t)0x100)
+ struct tq_rule { char pat[64]; qos_class_t cls; };
+-struct tq_thread { unsigned tid; qos_class_t cls; char name[48]; };
+-static struct tq_rule tq_rules[TQ_MAX_RULES];
+-static int tq_nrules;
++struct tq_thread { unsigned tid; qos_class_t cls, clsb; char name[48]; };
++static struct tq_rule tq_rules[TQ_MAX_RULES], tq_rulesb[TQ_MAX_RULES];
++static int tq_nrules, tq_nrulesb;
++static volatile int tq_side;
+ static int tq_on;
+ static pthread_once_t tq_once = PTHREAD_ONCE_INIT;
+ static pthread_mutex_t tq_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -1463,6 +1472,7 @@ static const char *tq_class_name( qos_class_t c )
+     case QOS_CLASS_DEFAULT:          return "default";
+     case QOS_CLASS_UTILITY:          return "utility";
+     case QOS_CLASS_BACKGROUND:       return "background";
++    case TQ_REALTIME:                return "realtime";
+     default:                         return "?";
+     }
+ }
+@@ -1473,6 +1483,7 @@ static qos_class_t tq_parse_class( const char *s )
+     if (!strcmp( s, "user-initiated" ) || !strcmp( s, "initiated" )) return QOS_CLASS_USER_INITIATED;
+     if (!strcmp( s, "default" )) return QOS_CLASS_DEFAULT;
+     if (!strcmp( s, "utility" )) return QOS_CLASS_UTILITY;
++    if (!strcmp( s, "realtime" )) return TQ_REALTIME;
+     if (!strcmp( s, "background" )) return QOS_CLASS_BACKGROUND;
+     return QOS_CLASS_UNSPECIFIED;
+ }
+@@ -1503,11 +1514,12 @@ static char *tq_trim( char *s, char *end )   /* [s, end) without surrounding bla
+     return s;
+ }
+ 
+-static void tq_init_once(void)
++static int tq_read( const char *var, struct tq_rule *tq_rules )
+ {
+-    const char *e = getenv( "MADEIRA_THREAD_QOS" );
++    const char *e = getenv( var );
++    int tq_nrules = 0;
+     char buf[1024], *p, *next;
+-    if (!e || !*e) return;
++    if (!e || !*e) return 0;
+     snprintf( buf, sizeof(buf), "%s", e );
+     for (p = buf; p && *p && tq_nrules < TQ_MAX_RULES; p = next)
+     {
+@@ -1527,8 +1539,23 @@ static void tq_init_once(void)
+         strcpy( tq_rules[tq_nrules].pat, pat );
+         tq_rules[tq_nrules++].cls = c;
+     }
+-    tq_on = tq_nrules > 0;
+-    dprintf( 2, "[thread-qos] MADEIRA_THREAD_QOS: %d rule(s)%s\n", tq_nrules, tq_on ? "" : ", switch off" );
++    dprintf( 2, "[thread-qos] %s: %d rule(s)%s\n", var, tq_nrules, tq_nrules ? "" : ", switch off" );
++    return tq_nrules;
++}
++
++static void tq_init_once(void)
++{
++    tq_nrules = tq_read( "MADEIRA_THREAD_QOS", tq_rules );
++    tq_nrulesb = tq_read( "MADEIRA_THREAD_QOS_B", tq_rulesb );
++    tq_on = tq_nrules > 0 || tq_nrulesb > 0;
++}
++
++void madeira_tq_side( int side )
++{
++    extern volatile int ios_eco_gen;
++    if (!tq_nrulesb || tq_side == side) return;
++    tq_side = side;
++    __atomic_add_fetch( &ios_eco_gen, 1, __ATOMIC_RELEASE );
+ }
+ 
+ static int tq_enabled(void)
+@@ -1546,7 +1573,7 @@ static qos_class_t tq_lookup( unsigned tid, char *name )
+     for (i = 0; i < TQ_MAX_THREADS; i++)
+         if (tq_threads[i].tid == tid)
+         {
+-            c = tq_threads[i].cls;
++            c = tq_side ? tq_threads[i].clsb : tq_threads[i].cls;
+             if (name) memcpy( name, tq_threads[i].name, sizeof(tq_threads[i].name) );
+             break;
+         }
+@@ -1555,7 +1582,7 @@ static qos_class_t tq_lookup( unsigned tid, char *name )
+ }
+ 
+ /* cls 0 removes the entry; returns 1 if the stored class changed */
+-static int tq_store( unsigned tid, qos_class_t cls, const char *name )
++static int tq_store( unsigned tid, qos_class_t cls, qos_class_t clsb, const char *name )
+ {
+     int i, free_slot = -1, changed = 0;
+     pthread_mutex_lock( &tq_lock );
+@@ -1566,17 +1593,17 @@ static int tq_store( unsigned tid, qos_class_t cls, const char *name )
+     }
+     if (i < TQ_MAX_THREADS)
+     {
+-        changed = tq_threads[i].cls != cls;
+-        if (cls)
++        changed = tq_threads[i].cls != cls || tq_threads[i].clsb != clsb;
++        if (cls || clsb)
+         {
+-            tq_threads[i].cls = cls;
++            tq_threads[i].cls = cls; tq_threads[i].clsb = clsb;
+             snprintf( tq_threads[i].name, sizeof(tq_threads[i].name), "%s", name ? name : "" );
+         }
+         else tq_threads[i].tid = 0;
+     }
+-    else if (cls && free_slot >= 0)
++    else if ((cls || clsb) && free_slot >= 0)
+     {
+-        tq_threads[free_slot].cls = cls;
++        tq_threads[free_slot].cls = cls; tq_threads[free_slot].clsb = clsb;
+         snprintf( tq_threads[free_slot].name, sizeof(tq_threads[free_slot].name), "%s", name ? name : "" );
+         __atomic_store_n( &tq_threads[free_slot].tid, tid, __ATOMIC_RELEASE );
+         changed = 1;
+@@ -1592,13 +1619,28 @@ int madeira_guest_qos_self( qos_class_t cls, int rel )
+     {
+         char name[48];
+         qos_class_t want = tq_lookup( tq_self_tid, name );
++        if (want == TQ_REALTIME)
++        {
++            if (tq_self_applied != TQ_REALTIME)
++            {
++                mach_timebase_info_data_t tb; mach_port_t self = mach_thread_self(); struct thread_time_constraint_policy pol; kern_return_t kr;
++                double ms;
++                mach_timebase_info( &tb ); ms = 1e6 * tb.denom / tb.numer;
++                pol.period = (uint32_t)(33 * ms); pol.computation = (uint32_t)(20 * ms); pol.constraint = (uint32_t)(33 * ms); pol.preemptible = TRUE;
++                kr = thread_policy_set( self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT );
++                mach_port_deallocate( mach_task_self(), self );
++                tq_self_applied = TQ_REALTIME;
++                dprintf( 2, "[thread-qos] %04x %s -> realtime%s\n", tq_self_tid, name, kr ? " REFUSED" : "" );
++            }
++            return 0;
++        }
+         if (want)
+         {
+             int r = pthread_set_qos_class_self_np( want, 0 );
+             if (want != tq_self_applied)
+             {
+                 tq_self_applied = want;
+-                dprintf( 2, "[thread-qos] %04x %s -> %s%s\n", tq_self_tid, name,
++                if (!tq_nrulesb || r) dprintf( 2, "[thread-qos] %04x %s -> %s%s\n", tq_self_tid, name,
+                          tq_class_name( want ), r ? " REFUSED, stays user-interactive" : "" );
+             }
+             if (!r) return 0;
+@@ -1606,7 +1648,7 @@ int madeira_guest_qos_self( qos_class_t cls, int rel )
+         else if (tq_self_applied)
+         {
+             tq_self_applied = QOS_CLASS_UNSPECIFIED;
+-            dprintf( 2, "[thread-qos] %04x (no rule now) -> user-interactive\n", tq_self_tid );
++            if (!tq_nrulesb) dprintf( 2, "[thread-qos] %04x (no rule now) -> user-interactive\n", tq_self_tid );
+         }
+     }
+     else if (cls != QOS_CLASS_USER_INTERACTIVE) tq_self_applied = QOS_CLASS_UNSPECIFIED;   /* ECO class */
+@@ -1624,7 +1666,7 @@ void ios_thread_qos_start( unsigned tid )
+ /* thread exit: a reused tid must not inherit the class */
+ void ios_thread_qos_exit( unsigned tid )
+ {
+-    if (tq_enabled()) tq_store( tid, QOS_CLASS_UNSPECIFIED, NULL );
++    if (tq_enabled()) tq_store( tid, QOS_CLASS_UNSPECIFIED, QOS_CLASS_UNSPECIFIED, NULL );
+ }
+ 
+ /* set_native_thread_name */
+@@ -1633,7 +1675,7 @@ static void ios_thread_qos_named( HANDLE handle, const char *name )
+     extern void ios_eco_apply_self(void);
+     extern volatile int ios_eco_gen;
+     unsigned self, tid = 0;
+-    qos_class_t cls = QOS_CLASS_UNSPECIFIED;
++    qos_class_t cls = QOS_CLASS_UNSPECIFIED, clsb = QOS_CLASS_UNSPECIFIED;
+     int i, changed;
+ 
+     if (!tq_enabled()) return;
+@@ -1652,7 +1694,9 @@ static void ios_thread_qos_named( HANDLE handle, const char *name )
+     if (!tid) return;
+     for (i = 0; i < tq_nrules; i++)
+         if (tq_glob( tq_rules[i].pat, name )) { cls = tq_rules[i].cls; break; }
+-    changed = tq_store( tid, cls, name );
++    for (i = 0; i < tq_nrulesb; i++)
++        if (tq_glob( tq_rulesb[i].pat, name )) { clsb = tq_rulesb[i].cls; break; }
++    changed = tq_store( tid, cls, clsb, name );
+     if (tid == self)
+     {
+         tq_self_tid = self;
+diff --git a/build/ntdll-unix/virtual_ios.c b/build/ntdll-unix/virtual_ios.c
+index 01d4c71..55c14db 100644
+--- a/build/ntdll-unix/virtual_ios.c
++++ b/build/ntdll-unix/virtual_ios.c
+@@ -22325,6 +22325,10 @@ static int ios_guest_section_is_host_data( const void *base, size_t size )
+ 
+ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+ {
++    { extern int signed_contains( const void *, size_t );   /* no-JIT: code is signed in, leave it alone */
++      if (signed_contains( base, size )) return 0; }
++    { extern int signed_dynamic( void *, size_t );   /* no-JIT: generated code with a signed twin */
++      if ((unix_prot & PROT_EXEC) && !(unix_prot & PROT_WRITE) && signed_dynamic( base, size )) return 0; }
+ #ifdef WINE_IOS
+     /* iOS-Madeira ml1030: A 32-BIT IMAGE PAGE IS DATA TO THE HOST — SO STOP
+      * ROUTING ITS WRITE REQUESTS THROUGH THE EXECUTABLE MACHINERY.
+@@ -32285,6 +32289,12 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
++    if (!offset)
++    {   /* no-JIT: an image with signed code must land at its fixed address */
++        extern uint64_t signed_module( const uint16_t *, size_t );
++        uint64_t va = signed_module( nt_name->Buffer, nt_name->Length / sizeof(WCHAR) );
++        if (va) image_info->map_addr = va;
++    }
+     status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type, is_builtin );
+     /* ml366: NAME the image whose placement failed. ml365's mmdevapi load
+      * returned c0000017 with zero attributable evidence — the [va-scan]
+@@ -32327,6 +32337,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+         ERR("iOS virtual_map_image: view=%p is_builtin=%d offset=%ld\n",
+             view->base, is_builtin, (long)offset);
+ #endif
++        if (!offset) { extern void signed_apply( void * ); signed_apply( view->base ); }
+         if (is_builtin && !offset) add_builtin_module( view->base, NULL );
+ #ifdef WINE_IOS
+         /* For builtin images on iOS: eagerly trigger the JIT copy for each
+@@ -33865,7 +33876,8 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+     /* reserve space for shared user data */
+ #ifdef WINE_IOS
+     /* iOS arm64 has mandatory 4GB __PAGEZERO — can't map at 0x7ffe0000 */
+-    user_shared_data = NULL;
++    /* AOT: the same address on every launch, because signed code has it built in (kuser-rebase). */
++    user_shared_data = (void *)0x7170000000ull;
+ #endif
+     status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&user_shared_data, 0, &data_size,
+                                       MEM_RESERVE | MEM_COMMIT, PAGE_READONLY );
+@@ -38829,6 +38841,88 @@ static void ios_sc2_note_commit( void *addr, SIZE_T size )
+     }
+ }
+ 
++#ifdef WINE_IOS
++/* Kept blocks: the game's background helpers give back and take again ordinary 64 KB - 1 MB blocks all the time, and each
++ * round trip unmaps, maps and page-faults. A whole plain read-write block that is released stays mapped here and is
++ * handed out again (cleared) for the next request of the same size. MADEIRA_KEEP_MB: how much may be kept (0 = off). */
++#define IOS_KEEP_N 1024
++static struct { char *base; size_t size; void *peb; } ios_keep[IOS_KEEP_N];
++static unsigned int ios_keep_n;
++static size_t ios_keep_bytes;
++static unsigned long ios_keep_hits, ios_keep_asks, ios_keep_frees;
++static pthread_mutex_t ios_keep_lock = PTHREAD_MUTEX_INITIALIZER;
++static size_t ios_keep_max( void )
++{
++    static long mb = -1;
++    if (mb < 0)
++    {
++        const char *e = getenv( "MADEIRA_KEEP_MB" );
++        long v = e ? atol( e ) : 64;
++        mb = v < 0 ? 0 : v;
++        dprintf( 2, "[keep] up to %ld MB of released blocks\n", mb );
++    }
++    return (size_t)mb << 20;
++}
++static void *ios_keep_get( size_t size )
++{
++    void *peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL, *ret = NULL;
++    unsigned int i;
++    size = ROUND_SIZE( 0, size, page_mask );
++    if (size < 0x10000 || size > 0x100000 || !ios_keep_max()) return NULL;
++    pthread_mutex_lock( &ios_keep_lock );
++    ios_keep_asks++;
++    for (i = ios_keep_n; i-- > 0;)
++        if (ios_keep[i].size == size && ios_keep[i].peb == peb)
++        {
++            ret = ios_keep[i].base;
++            ios_keep[i] = ios_keep[--ios_keep_n];
++            ios_keep_bytes -= size;
++            ios_keep_hits++;
++            break;
++        }
++    if (!(ios_keep_asks % 20000))
++        dprintf( 2, "[keep] asked %lu, reused %lu, released %lu, holding %u blocks, %lu KB\n",
++                 ios_keep_asks, ios_keep_hits, ios_keep_frees, ios_keep_n, (unsigned long)(ios_keep_bytes >> 10) );
++    pthread_mutex_unlock( &ios_keep_lock );
++    if (ret) memset( ret, 0, size );
++    return ret;
++}
++/* 1 = kept, 2 = already released, 0 = release it for real */
++static int ios_keep_put( char *base, SIZE_T *out )
++{
++    void *peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
++    struct file_view *view;
++    sigset_t sigset;
++    size_t size = 0;
++    unsigned int i;
++    int ret = 0;
++    BYTE vprot;
++
++    if (!ios_keep_max() || ((UINT_PTR)base & 0xffff) || (UINT_PTR)base < 0x7000000000ULL || (UINT_PTR)base >= 0x7c00000000ULL) return 0;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if ((view = find_view( base, 0 )) && view->base == base && is_view_valloc( view ) &&
++        !(view->protect & (SEC_FILE | SEC_IMAGE | VPROT_SYSTEM | VPROT_WRITEWATCH | VPROT_PLACEHOLDER)) &&
++        view->size >= 0x10000 && view->size <= 0x100000 &&
++        get_vprot_range_size( base, view->size, 0xff, &vprot ) >= view->size &&
++        vprot == (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE))
++        size = view->size;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!size) return 0;
++    pthread_mutex_lock( &ios_keep_lock );
++    for (i = 0; i < ios_keep_n; i++) if (ios_keep[i].base == base) { ret = 2; break; }
++    if (!ret && ios_keep_n < IOS_KEEP_N && ios_keep_bytes + size <= ios_keep_max())
++    {
++        ios_keep[ios_keep_n].base = base; ios_keep[ios_keep_n].size = size; ios_keep[ios_keep_n++].peb = peb;
++        ios_keep_bytes += size;
++        ret = 1;
++    }
++    ios_keep_frees++;
++    pthread_mutex_unlock( &ios_keep_lock );
++    *out = size;
++    return ret;
++}
++#endif
++
+ /***********************************************************************
+  *           ios_sc_glued_pools                           (madeira-bcd)
+  *
+@@ -39418,6 +39512,16 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
+ 
+     TRACE("%p %p %08lx %x %08x\n", process, *ret, *size_ptr, type, protect );
+ #ifdef WINE_IOS
++    if (type == (MEM_RESERVE | MEM_COMMIT) && protect == PAGE_READWRITE && !*ret && !zero_bits && process == NtCurrentProcess())
++    {
++        void *kept = ios_keep_get( *size_ptr );
++        if (kept) { *ret = kept; *size_ptr = ROUND_SIZE( 0, *size_ptr, page_mask ); return STATUS_SUCCESS; }
++    }
++    if (type == MEM_RESERVE && !*ret && !zero_bits)
++    {   /* no-JIT: a program that unpacks code into its own memory gets the same address every launch */
++        extern uint64_t signed_anon( size_t );
++        *ret = (void *)signed_anon( *size_ptr );
++    }
+     /* ml284: does ANYTHING allocate/commit executable memory, and where?
+      *
+      * There is already an exec-allocation probe here using ERR(), but the `virtual` debug
+@@ -42516,6 +42620,13 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+     TRACE("%p %p %08lx %x\n", process, addr, size, type );
+ 
+ #ifdef WINE_IOS
++    if (type == MEM_RELEASE && !size && process == NtCurrentProcess())
++    {
++        SIZE_T held = 0;
++        int t = ios_keep_put( addr, &held );
++        if (t == 1) { *size_ptr = held; return STATUS_SUCCESS; }
++        if (t == 2) return STATUS_MEMORY_NOT_ALLOCATED;
++    }
+     ios_vm_note_free( addr, size, type );
+     /* ml966: a low guest allocation must be freed through its backing, and the
+      * translation retired so nothing can resolve through it afterwards.
+@@ -43151,6 +43262,21 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+         }
+         ERR("NtProtectVirtualMemory(orig=%p reversed=%p sz=0x%lx prot=0x%x)\n",
+             orig_addr, addr, (unsigned long)*size_ptr, new_prot);
++        /* No-JIT: the code of Windows' own libraries is signed and can never be written. A program that
++         * asks to write there wants to patch a function (Discord's SDK does): refuse, as Windows may, so
++         * it gives up. Granting it made every write fault and be retried for ever. */
++        {
++            extern int signed_contains( const void *, size_t );
++            if (process == NtCurrentProcess() && (new_prot & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
++                (ULONG_PTR)orig_addr >= 0x160000000 && (ULONG_PTR)orig_addr < 0x178000000 &&
++                signed_contains( orig_addr, size ? size : 1 ))
++            {
++                static LONG count;
++                if (InterlockedIncrement( &count ) <= 16)
++                    ERR("[signed] refused to make signed code writable: %p size 0x%lx\n", orig_addr, (unsigned long)size);
++                return STATUS_ACCESS_DENIED;
++            }
++        }
+     }
+ #endif
+ 
+diff --git a/build/win32u-unix/defwnd_ios.c b/build/win32u-unix/defwnd_ios.c
+index bb95136..c3a6a56 100644
+--- a/build/win32u-unix/defwnd_ios.c
++++ b/build/win32u-unix/defwnd_ios.c
+@@ -326,6 +326,26 @@ static BOOL set_window_text( HWND hwnd, const void *text, BOOL ansi )
+     else str = NULL;
+ 
+     TRACE( "%p, %s\n", hwnd, debugstr_w(str) );
++    {   /* no fonts yet: put window and dialog text in the log, so a message box can be read */
++        static int logged;
++        if (str && str[0] && logged < 200)
++        {
++            char line[1600];
++            int i, n = 0;
++            for (i = 0; str[i] && n < 1590; i++)
++            {
++                unsigned c = str[i];
++                if (c == '\n') { line[n++] = '\\'; line[n++] = 'n'; }
++                else if (c < 0x20) continue;
++                else if (c < 0x80) line[n++] = c;
++                else if (c < 0x800) { line[n++] = 0xc0 | (c >> 6); line[n++] = 0x80 | (c & 63); }
++                else { line[n++] = 0xe0 | (c >> 12); line[n++] = 0x80 | ((c >> 6) & 63); line[n++] = 0x80 | (c & 63); }
++            }
++            line[n] = 0;
++            logged++;
++            dprintf( 2, "[win-text] hwnd=%p %s\n", hwnd, line );
++        }
++    }
+ 
+     if (!(win = get_win_ptr( hwnd )))
+     {

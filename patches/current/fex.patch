@@ -1,0 +1,1288 @@
+diff --git a/External/rpmalloc b/External/rpmalloc
+--- a/External/rpmalloc
++++ b/External/rpmalloc
+@@ -1 +1 @@
+-Subproject commit f7f3e0bd735c565f3a3e3ad0e47b42ea99c61798
++Subproject commit f7f3e0bd735c565f3a3e3ad0e47b42ea99c61798-dirty
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 5d0e9a8..3fc032d 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -111,7 +111,7 @@ namespace x64 {
+     ARMEmitter::Reg::r8, ARMEmitter::Reg::r16, ARMEmitter::Reg::r17,
+   };
+ 
+-#ifdef FEX_IOS_HOST
++#if defined(FEX_IOS_HOST) || defined(__APPLE__)
+   // On Apple platforms, x18 is reserved for platform TLS. Do not use it.
+   constexpr std::array<ARMEmitter::Register, 6> RA = {
+     // All these callee saved
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8151ad5..23facb4 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -227,6 +227,15 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+     }
+   }
+ 
++#ifdef FEX_IOS_HOST
++  /* palworld-iphone: the phone's counter runs at 24 MHz where a PC's runs at a few GHz, and a game that waits "N cycles" in a loop
++   * (Unreal's idle workers) then spins about a hundred times longer than it means to. FEX_MADEIRA_TSCSCALE=6 shows it a 1.5 GHz
++   * counter. It is part of the translated code, so translating and running must agree. */
++  if (const char* E = getenv("FEX_MADEIRA_TSCSCALE"); E && *E >= '0' && *E <= '9') {
++    Config.TSCScale = atoi(E);
++  }
++#endif
++
+   // Track atomic TSO emulation configuration.
+   UpdateAtomicTSOEmulationConfig();
+ 
+@@ -1979,7 +1988,267 @@ void SpinParkSelf(uint64_t GuestRIP) {
+ } // namespace
+ #endif
+ 
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++// AOT: what the app hands over, on one page at a fixed address (see aot/wine/signed.c).
++struct AotFile { std::atomic<uint64_t> Used; volatile uint64_t Finished, Progress, Spare; };
++struct AotEntry { uint64_t Rip, Offset; };
++struct AotTable { const AotEntry* Index; uint64_t Count, Code, Size; };
++struct AotHeader { AotFile* File; uint64_t Capacity; const uint64_t* Lists[2]; uint64_t TableCount; AotTable Tables[16]; uint64_t UnpackedAt, UnpackedSize, UnpackedHash; };
++static thread_local bool AotInside = false;           // in CompileBlock already, so not a fresh request from the program
++static thread_local bool AotMissed = false;           // a block had to be translated
++static thread_local fextl::vector<uint64_t> AotNext;  // where the blocks translated so far jump to
++static AotHeader* const AotOut = reinterpret_cast<AotHeader*>(0x1787fc000ULL);
++
++// AOT: blocks translated on an earlier run and signed into the app, as libraries with an
++// index sorted by guest address. They run where the system mapped them.
++static uintptr_t AotLookup(uint64_t GuestRIP) {
++  // Code a program unpacked itself is only trusted to match its recording if every byte is the same.
++  if (GuestRIP - AotOut->UnpackedAt < AotOut->UnpackedSize) {
++    static const bool Same = [] {
++      uint64_t Hash = 0xcbf29ce484222325;
++      for (uint64_t At = AotOut->UnpackedAt + 0x1000; At < AotOut->UnpackedAt + 0x22000; At++) {
++        Hash = (Hash ^ *reinterpret_cast<const uint8_t*>(At)) * 0x100000001b3;
++      }
++      LogMan::Msg::EFmt("[aot] unpacked code fingerprint {:x}, expected {:x}", Hash, AotOut->UnpackedHash);
++      return Hash == AotOut->UnpackedHash;
++    }();
++    if (!Same) {
++      return 0;
++    }
++  }
++  for (uint64_t I = 0; I < AotOut->TableCount; I++) {
++    const AotTable& T = AotOut->Tables[I];
++    if (!T.Count || GuestRIP < T.Index[0].Rip || GuestRIP > T.Index[T.Count - 1].Rip) {
++      continue;
++    }
++    uint64_t Lo = 0, Hi = T.Count;
++    while (Lo < Hi) {
++      const uint64_t Mid = (Lo + Hi) / 2;
++      if (T.Index[Mid].Rip < GuestRIP) {
++        Lo = Mid + 1;
++      } else {
++        Hi = Mid;
++      }
++    }
++    if (Lo < T.Count && T.Index[Lo].Rip == GuestRIP) {
++      return T.Code + T.Index[Lo].Offset;
++    }
++  }
++  return 0;
++}
++
++// AOT: append a translated block to the file the app maps, so it can be signed in later.
++// File: bytes used, lists finished, progress in the current list, spare, then records {address, size, entry count,
++// {guest address, code offset}..., code padded to 8 bytes}. All fields are 8 bytes.
++// Where the block jumps to is added to AotNext: every jump thunk is b, br, ldr, blr, host address, guest address (BranchOps.cpp).
++static void AotRecord(uint64_t GuestRIP, const CPU::CPUBackend::CompiledCode& Code) {
++  for (const uint8_t *P = Code.BlockBegin, *E = P + Code.Size; P + 32 <= E; P += 4) {
++    uint32_t V[4];
++    memcpy(V, P, sizeof(V));
++    if (V[0] == 0x14000002 && (V[1] & 0xfffffc1f) == 0xd61f0000 && (V[3] & 0xfffffc1f) == 0xd63f0000) {
++      uint64_t Target;
++      memcpy(&Target, P + 24, sizeof(Target));
++      AotNext.push_back(Target);
++    }
++  }
++  AotMissed = true;
++  if (!AotOut->File) {
++    return;
++  }
++  const uint64_t Count = Code.EntryPoints.size(), CodeSize = (Code.Size + 7) & ~7ULL;
++  const uint64_t Need = 24 + Count * 16 + CodeSize;
++  const uint64_t At = AotOut->File->Used.fetch_add(Need);
++  if (At + Need > AotOut->Capacity) {
++    return;  // the reader sees Used > capacity and says so
++  }
++  auto* W = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(AotOut->File) + At);
++  uint64_t* E = W + 3;
++  for (auto [GuestAddr, HostAddr] : Code.EntryPoints) {
++    *E++ = GuestAddr;
++    *E++ = static_cast<const uint8_t*>(HostAddr) - Code.BlockBegin;
++  }
++  memcpy(E, Code.BlockBegin, Code.Size);
++  W[1] = Code.Size;
++  W[2] = Count;
++  std::atomic_ref<uint64_t>(W[0]).store(GuestRIP, std::memory_order_release);  // last: marks it complete
++}
++#endif
++
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++// AOT: every function of a loaded x64 file, from its own function table and the app's list. Each file once.
++static const uint64_t* AotList = nullptr;   // the app's list: count, trigger, sorted addresses
++// Can something outside a piece lead here? The list has every function, switch case and jump target that is known.
++bool AotCanEnter(uint64_t RIP) {
++  return !AotList || std::binary_search(AotList + 2, AotList + 2 + AotList[0], RIP);
++}
++static void AotImageStarts(uint64_t Base, fextl::vector<uint64_t>& Next) {
++  static std::mutex Lock;
++  static fextl::set<uint64_t> Done;
++  std::lock_guard lk {Lock};
++  if (!Base || *reinterpret_cast<const uint16_t*>(Base) != 0x5a4d || !Done.insert(Base).second) {
++    return;
++  }
++  const uint64_t PE = Base + *reinterpret_cast<const uint32_t*>(Base + 0x3c);
++  if (AotList) {
++    const uint64_t *First = AotList + 2, *Last = First + AotList[0];
++    const uint64_t End = Base + *reinterpret_cast<const uint32_t*>(PE + 24 + 56);
++    for (auto P = std::lower_bound(First, Last, Base); P < Last && *P < End; P++) {
++      Next.push_back(*P);
++    }
++  }
++  // Switch tables sit beside their function, in the code itself, as offsets from the file's start. A program
++  // whose code is scrambled on disk shows them only now. A value that points close to where it sits is one.
++  const uint32_t Sections = *reinterpret_cast<const uint16_t*>(PE + 6);
++  const uint64_t Table = PE + 24 + *reinterpret_cast<const uint16_t*>(PE + 20);
++  for (uint32_t I = 0; I < Sections; I++) {
++    const auto* S = reinterpret_cast<const uint32_t*>(Table + 40 * I);  // [2] size, [3] offset, [9] flags
++    if (!(S[9] & 0x20000000)) {
++      continue;
++    }
++    const uint32_t From = S[3], To = From + S[2];
++    for (uint32_t At = From; At + 4 <= To; At += 4) {
++      const uint32_t Target = *reinterpret_cast<const uint32_t*>(Base + At);
++      if (Target >= From && Target < To && Target - At + 0x10000 < 0x20000) {
++        Next.push_back(Base + Target);
++      }
++    }
++  }
++  const uint32_t RVA = *reinterpret_cast<const uint32_t*>(PE + 24 + 112 + 8 * 3), Size =*reinterpret_cast<const uint32_t*>(PE + 24 + 116 + 8 * 3);
++  for (uint32_t At = 0; RVA && At + 12 <= Size; At += 12) {
++    if (const uint32_t Start = *reinterpret_cast<const uint32_t*>(Base + RVA + At)) {
++      Next.push_back(Base + Start);
++    }
++  }
++}
++#endif
++
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++// AOT: likely starting points in code a program unpacked itself: its function table, pointers to code, and
++// functions after padding. A wrong guess only records a block nobody uses.
++static void AotUnpackedStarts(fextl::vector<uint64_t>& Next) {
++  const uint64_t Base = AotOut->UnpackedAt, Text = Base + 0x1000, TextEnd = Base + 0x22000, End = Base + AotOut->UnpackedSize;
++  const auto InText = [&](uint64_t A) { return A >= Text && A < TextEnd; };
++  for (uint64_t At = TextEnd; At + 12 <= End; At += 4) {
++    const auto* W = reinterpret_cast<const uint32_t*>(At);
++    const uint64_t Pointer = W[0] | uint64_t(W[1]) << 32;
++    if (InText(Pointer)) {
++      Next.push_back(Pointer);
++    }
++    if (InText(Base + W[0]) && InText(Base + W[1] - 1) && W[0] < W[1] && Base + W[2] >= TextEnd && Base + W[2] < End) {
++      Next.push_back(Base + W[0]);
++    }
++  }
++  // Tables of offsets from the start (switches).
++  for (uint64_t At = Base + 0x1000; At + 4 <= End; At += 4) {
++    const uint32_t Offset = *reinterpret_cast<const uint32_t*>(At);
++    if (InText(Base + Offset)) {
++      Next.push_back(Base + Offset);
++    }
++  }
++  // Wherever a branch can lead, and wherever a call comes back to. Read at every byte, since
++  // where the instructions begin is not known.
++  for (uint64_t At = Text; At + 8 < TextEnd; At++) {
++    const auto* B = reinterpret_cast<const uint8_t*>(At);
++    uint64_t Target = 0;
++    int32_t Rel;
++    if ((B[0] & 0xf0) == 0x70 || B[0] == 0xeb) {
++      Target = At + 2 + int8_t(B[1]);
++    } else if (B[0] == 0xe8 || B[0] == 0xe9) {
++      memcpy(&Rel, B + 1, 4);
++      Target = At + 5 + Rel;
++      if (B[0] == 0xe8 && InText(Target)) {
++        Next.push_back(At + 5);
++      }
++    } else if (B[0] == 0x0f && (B[1] & 0xf0) == 0x80) {
++      memcpy(&Rel, B + 2, 4);
++      Target = At + 6 + Rel;
++    } else if (B[0] == 0xff && (B[1] & 0xf8) == 0xd0) {  // call through a register
++      Next.push_back(At + 2);
++    } else if (B[0] == 0xff && B[1] == 0x15) {           // call through a pointer
++      Next.push_back(At + 6);
++    }
++    if (InText(Target)) {
++      Next.push_back(Target);
++    }
++  }
++  for (uint64_t At = Text + 16; At + 8 < TextEnd; At++) {
++    const auto* B = reinterpret_cast<const uint8_t*>(At);
++    if (!(At & 3) && B[-1] == 0xcc && B[0] != 0xcc) {
++      Next.push_back(At);
++    }
++    if ((B[0] & 0xfb) == 0x48 && B[1] == 0x8d && (B[2] & 0xc7) == 5) {  // lea of a code address
++      int32_t Rel;
++      memcpy(&Rel, B + 3, 4);
++      if (InText(At + 7 + Rel)) {
++        Next.push_back(At + 7 + Rel);
++      }
++    }
++  }
++}
++#endif
++
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  // AOT recording: when the program reaches a list's trigger address, translate everything on
++  // the list, so one run records it all. A list is {count, trigger, addresses...}; a trigger that
++  // is a program's base address means any code in that program, and 0 any code at all. (AotPretranslate)
++  for (const uint64_t*& Slot : AotOut->Lists) {
++    if (Slot && (!Slot[1] || (Slot[1] & 0xffff ? Slot[1] == GuestRIP : GuestRIP - Slot[1] < 0x10000000))) {
++      const uint64_t* List = std::exchange(Slot, nullptr);
++      AotList = AotList ? AotList : List;
++      auto* Thread = Frame->Thread;
++      AotInside = true;
++      for (uint64_t I = 2; I < List[0] + 2; I++) {
++        if (List[I] != GuestRIP && !AotLookup(List[I]) && !Thread->LookupCache->FindBlock(Thread, List[I]) &&
++            SyscallHandler->QueryGuestExecutableRange(Thread, List[I]).Size) {  // skip what isn't loaded
++          CompileBlock(Frame, List[I], MaxInst);
++        }
++        AotOut->File->Progress = I - 1;
++      }
++      AotInside = false;
++      AotNext.clear();
++      AotOut->File->Finished = AotOut->File->Finished + 1;
++    }
++  }
++  // A program that meets code not signed yet cannot go on: running it would only raise an error whose
++  // handling needs more such code. So record all that can be reached from here, then stop the program.
++  if (!AotInside) {
++    AotInside = true;
++    AotMissed = false;
++    // Where the program was: the last block it ran, for the report below.
++    const auto [_, From] = GetFrameBlockInfo(Frame);
++    const uint64_t FromRIP = From ? From->RIP : 0, FromSize = From ? From->GuestSize : 0, StateRIP = Frame->State.rip;
++    const uintptr_t Result = CompileBlock(Frame, GuestRIP, MaxInst);
++    if (AotMissed && AotOut->File) {
++      auto* Thread = Frame->Thread;
++      if (auto File = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP)) {
++        AotImageStarts(File->FileStartVA, AotNext);
++      }
++      if (GuestRIP - AotOut->UnpackedAt < AotOut->UnpackedSize) {
++        AotUnpackedStarts(AotNext);
++      }
++      // The list again: libraries loaded since the program's first instruction were skipped then.
++      for (uint64_t I = 2; AotList && I < AotList[0] + 2; I++) {
++        AotNext.push_back(AotList[I]);
++      }
++      size_t Done = 1;
++      while (!AotNext.empty() && Done < 300000) {
++        const uint64_t At = AotNext.back();
++        AotNext.pop_back();
++        if (!AotLookup(At) && !Thread->LookupCache->FindBlock(Thread, At) && SyscallHandler->QueryGuestExecutableRange(Thread, At).Size) {
++          CompileBlock(Frame, At, MaxInst);
++          Done++;
++        }
++      }
++      LogMan::Msg::EFmt("[aot] came from block {:x}+{:x}, state rip {:x}", FromRIP, FromSize, StateRIP);
++      LogMan::Msg::EFmt("[aot] stopped at code not signed yet: {:x}; recorded {} pieces", GuestRIP, Done);
++      NtTerminateProcess(reinterpret_cast<void*>(-1), 0xA07);
++    }
++    AotNext.clear();
++    AotInside = false;
++    return Result;
++  }
++#endif
+ #if defined(FEX_IOS_HOST) && defined(_WIN32)
+   // fex-exit-runaway: read on the first compile of the process, while the C runtime is alive
+   static const bool IosExitRunawayOn = [] {
+@@ -3146,6 +3415,21 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return 0;
+   }
+ 
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  if (const uintptr_t Signed = AotLookup(GuestRIP)) {
++    const uint64_t Page = GuestRIP & ~uint64_t {FEXCore::Utils::FEX_PAGE_SIZE - 1};
++    const fextl::vector<uint64_t> Entries {GuestRIP}, Pages {Page};
++    if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entries, Page, FEXCore::Utils::FEX_PAGE_SIZE)) {
++      SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++    }
++    Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, Pages, reinterpret_cast<void*>(Signed));
++    Thread->FrontendDecoder->DelayedDisownBuffer();
++    Thread->FrontendDecoder->ValidateDisownedOrFree();
++    Thread->OpDispatcher->ValidateDisownedOrFree();
++    return Signed;
++  }
++#endif
++
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+   std::optional<DiskCache::CodeHitData> Hit;
+   std::optional<uint64_t> DiskCacheGuestCodeKey;
+@@ -3244,6 +3528,25 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     DiskCache.Validate(*DiskCacheGuestCodeKey, *Hit, CompiledCode, Region);
+   }
+ 
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  if (CompiledCode.BlockBegin) {
++    AotRecord(GuestRIP, CompiledCode);
++    // A very long function is cut into pieces, and the next piece is not always a jump found above:
++    // follow on from every piece that doesn't end in a return or an unconditional jump.
++    if (NeedsAddGuestCodeRanges) {
++      for (const auto& Block : Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks) {
++        if (!Block.NumInstructions) {
++          continue;
++        }
++        const auto Last = Block.DecodedInstructions[Block.NumInstructions - 1].OP;
++        if (Last != 0xC2 && Last != 0xC3 && Last != 0xE9 && Last != 0xEB) {
++          AotNext.push_back(Block.Entry + Block.Size);
++        }
++      }
++    }
++  }
++#endif
++
+   // if this ever fires, we need to serialize the offset into disk cache
+   LOGMAN_THROW_A_FMT(StartAddr == GuestRIP, "StartAddr offset from GuestRIP");
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index cea0b58..3b01075 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -60,10 +60,21 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
+   CTX->SyscallHandler->SleepThread(CTX, Frame);
+ }
+ 
+-constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
++constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 8;
++
++// AOT: the dispatcher is signed into the app, so it has to be emitted identically every
++// launch: at a fixed address, with its pointers on their own (writable) page after the code.
++static void* AotDispatcherBuffer() {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  if (void* Fixed = FEXCore::Allocator::VirtualAlloc(reinterpret_cast<void*>(0x178000000ULL), MAX_DISPATCHER_CODE_SIZE, true)) {
++    return Fixed;
++  }
++#endif
++  return FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true);
++}
+ 
+ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+-  : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
++  : Arm64Emitter(ctx, AotDispatcherBuffer(), MAX_DISPATCHER_CODE_SIZE)
+   , CTX {ctx} {
+ #if defined(FEX_IOS_HOST) && !defined(ARCHITECTURE_arm64ec)
+   // The dispatcher is the first thing emitted in a process, and FEXCore::Allocator::VirtualAlloc
+@@ -78,6 +89,11 @@ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+ #endif
+   SetWriteOffset(FEXCore::DualMap::WriteOffset);
+   EmitDispatcher();
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  // AOT: ask for the code page to be executable; the app answers by mapping the signed copy.
++  FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(GetBufferBase()), 0x4000,
++                                     FEXCore::Allocator::ProtectOptions::Read | FEXCore::Allocator::ProtectOptions::Exec);
++#endif
+ 
+   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
+ }
+@@ -992,6 +1008,9 @@ void Dispatcher::EmitDispatcher() {
+   }
+ #endif
+ 
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  Align(0x4000);  // AOT: run-time pointers start on the next page
++#endif
+   (void)Bind(&l_CTX);
+   dc64(reinterpret_cast<uintptr_t>(CTX));
+   (void)Bind(&l_Sleep);
+@@ -1024,6 +1043,14 @@ void Dispatcher::EmitDispatcher() {
+                     Start, End, AbsoluteLoopTopAddress, AbsoluteLoopTopAddressFillSRA, AbsoluteLoopTopAddressEnterEC,
+                     AbsoluteLoopTopAddressEnterECFillSRA, reinterpret_cast<uint64_t>(CallbackPtr),
+                     reinterpret_cast<uint64_t>(DispatchPtr));
++  // AOT: record the generated code so it can be signed into the app.
++  for (uint64_t At = Start; At < End; At += 256) {
++    fextl::string Hex;
++    for (uint64_t W = At; W < At + 256 && W < End; W += 4) {
++      Hex += fextl::fmt::format("{:08x}", *reinterpret_cast<const uint32_t*>(W));
++    }
++    LogMan::Msg::EFmt("[disp-hex] {:x} {}", At - Start, Hex);
++  }
+ 
+   /* ml930: PUBLISH THE WHOLE REGION MAP, not just six landmarks.
+    *
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 771f371..6661d1f 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -41,6 +41,12 @@ static bool MadeiraExecTrackOn() {
+   return On;
+ }
+ 
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++namespace FEXCore::Context {
++bool AotCanEnter(uint64_t RIP); // Core.cpp
++}
++#endif
++
+ namespace FEXCore::Frontend {
+ #include "Interface/Core/VSyscall/VSyscall.inc"
+ 
+@@ -1924,7 +1930,14 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   /* [iOS-Madeira] verbose Decoder log suppressed */ // LogMan::Msg::IFmt("[iOS] Decoder: Done! TotalInstructions={}, Blocks={}", TotalInstructions, BlockInfo.Blocks.size());
+ 
+   for (auto& Block : BlockInfo.Blocks) {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++    // AOT: signed code cannot be translated again when something jumps into the middle of a piece (a switch case, a
++    // shared tail), so every block that something else may lead to can be entered. Not simply every block: the way
++    // into one costs a jump over it each time the code before runs on, and keeps flags and registers from being carried across.
++    Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry) || Context::AotCanEnter(Block.Entry);
++#else
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
++#endif
+   }
+ 
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 1132f11..cd7d0c1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -276,7 +276,7 @@ DEF_OP(ExitFunction) {
+           // ExitFunctionLink looks for to relink this callsite as a `bl`.
+           if (!Op->CallReturnBlock.IsInvalid()) {
+             PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-            (void)adr(TMP1, &l_CallReturn);
++            if (!AotLean()) (void)adr(TMP1, &l_CallReturn);
+           }
+         } else if (!Op->CallReturnBlock.IsInvalid()) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index f820e92..e9d640f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -631,6 +631,15 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     }
+   }
+ 
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  // AOT: a callsite in signed code cannot be patched (tables: see AotHeader in Core.cpp).
++  for (const uint64_t *T = reinterpret_cast<const uint64_t*>(0x1787fc000ULL) + 5, *E = T + 4 * T[-1]; T < E; T += 4) {
++    if (reinterpret_cast<uintptr_t>(Record) - T[2] < T[3]) {
++      return HostCode;
++    }
++  }
++#endif
++
+   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
+   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+@@ -940,7 +949,7 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+ #endif
+ }
+ 
+-void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
++void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool ReturnLanding) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+   adr_OrRestart(TMP1, &HeaderLabel);
+@@ -1012,7 +1021,7 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
+     }
+   }
+ 
+-  EmitSuspendInterruptCheck();
++  if (!(ReturnLanding && AotLean())) EmitSuspendInterruptCheck();
+ }
+ 
+ 
+@@ -1272,6 +1281,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCodeImpl(uint64_t Entry, uint64_t
+           // If we just emitted a call, but the block we're now emitting is not the return block so don't fallthrough.
+           b_OrRestart(PendingCallReturnTargetLabel);
+         }
++        const bool ReturnLanding = PendingCallReturnTargetLabel == &IsReturnTarget->second;   // reached by falling out of the call just emitted
+         PendingCallReturnTargetLabel = nullptr;
+ 
+         BindOrRestart(&IsReturnTarget->second);
+@@ -1281,7 +1291,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCodeImpl(uint64_t Entry, uint64_t
+         /* ml1206: the high 16 bits carry the bytes left in this translation from the block start, so the
+          * dump can print the whole block (guest addresses stay below 2^48). */
+         IosRingEntryRIP = BlockStartRIP | (std::min<uint64_t>(Entry + Size - BlockStartRIP, 0xffff) << 48);   /* ml1205 */
+-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
++        EmitEntryPoint(JITCodeHeaderLabel, CheckTF, ReturnLanding);
+         // [iOS-Madeira] verbose EmitEntryPoint-done log suppressed
+       }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 95ede71..a579c4a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -750,7 +750,15 @@ private:
+ 
+   void EmitSuspendInterruptCheck();
+ 
+-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
++  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool ReturnLanding = false);
++  /* palworld-iphone: code translated ahead of time and signed (FEX_MADEIRA_AOTLEAN=1 while translating) is never relinked while it
++   * runs, so the call marker has no reader; and where a call returns there is no need to look at the suspend doorbell again: the
++   * function it came back from looked at it on entry, and every loop looks at it where it jumps back. */
++  static bool AotLean() {
++    static int On = -1;
++    if (On < 0) { const char* E = getenv("FEX_MADEIRA_AOTLEAN"); On = E && *E == '1'; }
++    return On == 1;
++  }
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 9bc44ef..626765f 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -62,7 +62,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ #endif
+ 
+   const size_t L2TableSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8;
+-  TotalCacheSize = L2TableSize + CODE_SIZE + MAX_L1_SIZE;
++  TotalCacheSize = L2TableSize + CODE_SIZE + MaxL1Size();
+ 
+   // Block cache ends up looking like this
+   // PageMemoryMap[VirtualMemoryRegion >> 12]
+@@ -79,7 +79,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   if (!L2Enabled) {
+     // ml606: L1-ONLY. Skip the 16MB L2 table and the 32MB backing arena
+     // entirely — with DisableL2Cache the JIT never emits a lookup against them.
+-    AllocationSize = MAX_L1_SIZE;
++    AllocationSize = MaxL1Size();
+ #ifdef FEX_IOS_HOST
+     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(AllocationSize, false, true));
+ #else
+@@ -130,7 +130,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+     // ml606: the allocation IS the L1 array.
+     L1Pointer = AllocationBase;
+   }
+-  FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
++  FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MaxL1Size());
+ 
+   {
+     const uint64_t Live = LookupCacheLive.fetch_add(1, std::memory_order_relaxed) + 1;
+@@ -148,7 +148,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+     L1PointerMask = MIN_L1_ENTRIES - 1;
+   } else {
+     // Start at maximum instead.
+-    L1PointerMask = MAX_L1_ENTRIES - 1;
++    L1PointerMask = MaxL1Entries() - 1;
+   }
+ 
+ #ifdef FEX_IOS_HOST
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 50d8425..843b6e9 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++#include <cstdlib>
+ #include <atomic>
+ #include <chrono>
+ #include "Interface/Context/Context.h"
+@@ -330,7 +331,7 @@ public:
+                                       static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
+ 
+       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+-        if (CurrentL1Entries < MAX_L1_ENTRIES) {
++        if (CurrentL1Entries < MaxL1Entries()) {
+           // MADEIRA (upstream merge): upstream now drops the whole L1 here because entries whose
+           // address has the new mask bit set would be unreachable by InvalidateCache. The pin's
+           // InvalidateCache already walks every possible L1 size (dfcc61490), and on Windows
+@@ -350,7 +351,7 @@ public:
+ 
+           // Madvise the entries that we are dropping. Gives the memory back to the OS.
+           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+-          size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
++          size_t ZeroMemorySize = (MaxL1Entries() - CurrentL1Entries) * sizeof(LookupCacheEntry);
+           FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, RecommitOnClear);
+ 
+           // Update the thread's L1 pointer mask to increase how much cache it uses.
+@@ -645,9 +646,23 @@ private:
+    * is expected to cost little). Also shrinks each per-thread allocation by
+    * 14MB ([TI-IC] lookupcache-alloc size drops 0x6000000 → 0x5200000, which
+    * doubles as the deploy marker). */
+-  constexpr static size_t MAX_L1_ENTRIES = 128 * 1024; // Must be a power of 2
++  // AOT: FEX_MADEIRA_L1MAX=<thousands of entries, power of two> raises the ceiling a busy thread's
++  // table may grow to; only threads that keep missing grow, the rest stay small.
++  static size_t MaxL1Entries() {
++    static const size_t V = [] {
++      const char* E = std::getenv("FEX_MADEIRA_L1MAX");
++      size_t K = E ? static_cast<size_t>(std::atoi(E)) : 128;
++      if (K < 128 || K > 2048 || (K & (K - 1))) {
++        K = 128;
++      }
++      return K * 1024;
++    }();
++    return V;
++  }
+ #else
+-  constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
++  static size_t MaxL1Entries() {
++    return 1 * 1024 * 1024;
++  }
+ #endif
+ 
+ #ifdef FEX_IOS_HOST
+@@ -666,7 +681,9 @@ private:
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+ #endif
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+-  constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
++  static size_t MaxL1Size() {
++    return MaxL1Entries() * sizeof(LookupCacheEntry);
++  }
+ 
+   size_t AllocateOffset {};
+ 
+diff --git a/Source/Windows/ARM64EC/CMakeLists.txt b/Source/Windows/ARM64EC/CMakeLists.txt
+index dbe7cbc..1edfab6 100644
+--- a/Source/Windows/ARM64EC/CMakeLists.txt
++++ b/Source/Windows/ARM64EC/CMakeLists.txt
+@@ -10,6 +10,7 @@ add_library(arm64ecfex SHARED
+   Module.cpp
+   Module.S
+   IosJitAlias.cpp
++  IosFastImports.cpp
+   ${ARM64ECFEX_DEF}
+   $<TARGET_OBJECTS:FEXCore_object>)
+ 
+diff --git a/Source/Windows/ARM64EC/IosFastImports.cpp b/Source/Windows/ARM64EC/IosFastImports.cpp
+new file mode 100644
+index 0000000..463c7cf
+--- /dev/null
++++ b/Source/Windows/ARM64EC/IosFastImports.cpp
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: MIT
++// Each call from translated x86-64 code into an ARM64EC system library leaves the JIT and comes
++// back. A few functions that are only a handful of instructions are called millions of times a
++// second (measured in Palworld: memcpy ~1.4M/s, TlsGetValue ~1.1M/s of ~4.4M/s), so the crossing
++// costs far more than the work. This points x86-64 images' imports of them at x86-64 copies that
++// FEX translates in place. MADEIRA_FAST_IMPORTS=0 turns it off.
++#include <mutex>
++
++#include <FEXCore/Utils/LogManager.h>
++#include <windows.h>
++#include <winternl.h>
++
++#include "IosFastImports.h"
++#include "IosFastImportsBlob.h"
++#include "IosFastImportsScan.h"
++
++extern "C" NTSTATUS NtProtectVirtualMemoryNative(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*);
++
++namespace IosFastImports {
++namespace {
++constexpr uint32_t StubOffset[kCount] = {kOff_s_tls_get_value, kOff_s_memcpy, kOff_s_memmove,
++                                         kOff_s_memset,        kOff_s_truncf, kOff_s_finite};
++// Where a copy sends what it does not handle itself (0: it handles everything).
++constexpr uint32_t SlotOffset[kCount] = {kOff_slot_tls, kOff_slot_memcpy, kOff_slot_memmove, kOff_slot_memset, 0, 0};
++
++uint8_t* Stubs;
++std::mutex Lock;
++uint64_t Originals[kCount];
++struct Range {
++  uint64_t Begin, End;
++};
++Range Seen[1024];
++size_t SeenCount;
++size_t SeenNext;
++
++void Remember(uint64_t Begin, uint64_t End) {
++  Seen[SeenNext] = {Begin, End};
++  SeenNext = (SeenNext + 1) % (sizeof(Seen) / sizeof(Seen[0]));
++  if (SeenCount < sizeof(Seen) / sizeof(Seen[0])) {
++    ++SeenCount;
++  }
++}
++
++bool Readable(const MEMORY_BASIC_INFORMATION& Info) {
++  return Info.State == MEM_COMMIT && !(Info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
++}
++
++bool Write(uint64_t* Slot, uint64_t Value) {
++  void* Page = Slot;
++  SIZE_T Size = sizeof(*Slot);
++  ULONG Old = 0;
++  if (NtProtectVirtualMemoryNative(GetCurrentProcess(), &Page, &Size, PAGE_READWRITE, &Old)) {
++    return false;
++  }
++  __atomic_store_n(Slot, Value, __ATOMIC_RELEASE);
++  NtProtectVirtualMemoryNative(GetCurrentProcess(), &Page, &Size, Old, &Old);
++  return true;
++}
++} // namespace
++
++size_t StubBytes() {
++  return sizeof(kFastImportsBlob);
++}
++
++void Init(void* Page) {
++  memcpy(Page, kFastImportsBlob, sizeof(kFastImportsBlob));
++  Stubs = static_cast<uint8_t*>(Page);
++  LogMan::Msg::IFmt("[fast-imports] rev=fast-imports-1 ready at {:#x} (MADEIRA_FAST_IMPORTS=0 turns it off)",
++                    reinterpret_cast<uint64_t>(Page));
++}
++
++void Notice(uint64_t Address) {
++  // try_lock: a compile that interrupts this one on the same thread must not wait for it.
++  if (!Stubs || !Lock.try_lock()) {
++    return;
++  }
++  std::lock_guard Guard {Lock, std::adopt_lock};
++  for (size_t i = 0; i < SeenCount; ++i) {
++    if (Address >= Seen[i].Begin && Address < Seen[i].End) {
++      return;
++    }
++  }
++
++  MEMORY_BASIC_INFORMATION Info {};
++  if (!VirtualQuery(reinterpret_cast<void*>(Address), &Info, sizeof(Info))) {
++    return;
++  }
++  const uint64_t Base = reinterpret_cast<uint64_t>(Info.AllocationBase);
++  const uint64_t RegionEnd = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
++  MEMORY_BASIC_INFORMATION Head {};
++  uint32_t Size = 0;
++  if (Base && VirtualQuery(reinterpret_cast<void*>(Base), &Head, sizeof(Head)) && Readable(Head) && Head.RegionSize >= 0x1000) {
++    Size = PlainX64ImageSize(reinterpret_cast<const uint8_t*>(Base));
++  }
++  if (!Size) {
++    Remember(Base ? Base : Address, RegionEnd);
++    return;
++  }
++
++  unsigned Patched = 0, Unfilled = 0, Other = 0;
++  Scan(reinterpret_cast<uint8_t*>(Base), Size, [&](int F, uint64_t* Slot, uint64_t NameRva) {
++    const uint64_t Value = __atomic_load_n(Slot, __ATOMIC_ACQUIRE);
++    const uint64_t Copy = reinterpret_cast<uint64_t>(Stubs) + StubOffset[F];
++    if (Value == Copy) {
++      return;
++    }
++    if (!Value || Value == NameRva) {
++      ++Unfilled;
++      return;
++    }
++    if (!Originals[F]) {
++      Originals[F] = Value;
++      if (SlotOffset[F]) {
++        __atomic_store_n(reinterpret_cast<uint64_t*>(Stubs + SlotOffset[F]), Value, __ATOMIC_RELEASE);
++      }
++    }
++    // A different implementation behind the same name is left alone.
++    if (Value != Originals[F]) {
++      ++Other;
++      return;
++    }
++    if (Write(Slot, Copy)) {
++      ++Patched;
++    }
++  });
++  // The loader has not finished with this image: look again at its next compile.
++  if (!Unfilled) {
++    Remember(Base, Base + Size);
++  }
++  if (Patched || Other) {
++    LogMan::Msg::IFmt("[fast-imports] image {:#x}: {} imports now stay in translated code, {} left as they were", Base, Patched, Other);
++  }
++}
++
++void Forget(uint64_t Address) {
++  std::lock_guard Guard {Lock};
++  for (size_t i = 0; i < SeenCount; ++i) {
++    if (Address >= Seen[i].Begin && Address < Seen[i].End) {
++      Seen[i] = {0, 0};
++    }
++  }
++}
++} // namespace IosFastImports
+diff --git a/Source/Windows/ARM64EC/IosFastImports.h b/Source/Windows/ARM64EC/IosFastImports.h
+new file mode 100644
+index 0000000..2623d68
+--- /dev/null
++++ b/Source/Windows/ARM64EC/IosFastImports.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace IosFastImports {
++// Bytes of guest memory Init needs.
++size_t StubBytes();
++// Copy the shortcut functions into Page (writable guest memory, not ARM64EC code).
++void Init(void* Page);
++// Guest code at Address is about to be compiled: shortcut its image's imports, once.
++void Notice(uint64_t Address);
++// An image was unmapped; another may be mapped at the same place.
++void Forget(uint64_t Address);
++} // namespace IosFastImports
+diff --git a/Source/Windows/ARM64EC/IosFastImportsBlob.h b/Source/Windows/ARM64EC/IosFastImportsBlob.h
+new file mode 100644
+index 0000000..c53fa54
+--- /dev/null
++++ b/Source/Windows/ARM64EC/IosFastImportsBlob.h
+@@ -0,0 +1,66 @@
++// Generated by make-fast-imports-blob.sh from IosFastImportsStubs.s. Do not edit.
++#pragma once
++constexpr uint32_t kOff_s_end = 0x260;
++constexpr uint32_t kOff_s_finite = 0x223;
++constexpr uint32_t kOff_s_memcpy = 0x23;
++constexpr uint32_t kOff_s_memmove = 0xda;
++constexpr uint32_t kOff_s_memset = 0x191;
++constexpr uint32_t kOff_s_tls_get_value = 0x0;
++constexpr uint32_t kOff_s_truncf = 0x21c;
++constexpr uint32_t kOff_slot_memcpy = 0x248;
++constexpr uint32_t kOff_slot_memmove = 0x250;
++constexpr uint32_t kOff_slot_memset = 0x258;
++constexpr uint32_t kOff_slot_tls = 0x240;
++constexpr unsigned char kFastImportsBlob[] = {
++  0x83, 0xf9, 0x40, 0x73, 0x18, 0x89, 0xc8, 0x65, 0xc7, 0x04, 0x25, 0x68,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x48, 0x8b, 0x04, 0xc5,
++  0x80, 0x14, 0x00, 0x00, 0xc3, 0xff, 0x25, 0x1d, 0x02, 0x00, 0x00, 0x48,
++  0x89, 0xc8, 0x49, 0x83, 0xf8, 0x10, 0x77, 0x62, 0x49, 0x83, 0xf8, 0x08,
++  0x72, 0x17, 0xf3, 0x0f, 0x7e, 0x02, 0xf3, 0x42, 0x0f, 0x7e, 0x4c, 0x02,
++  0xf8, 0x66, 0x0f, 0xd6, 0x01, 0x66, 0x42, 0x0f, 0xd6, 0x4c, 0x01, 0xf8,
++  0xc3, 0x49, 0x83, 0xf8, 0x04, 0x72, 0x17, 0x66, 0x0f, 0x6e, 0x02, 0x66,
++  0x42, 0x0f, 0x6e, 0x4c, 0x02, 0xfc, 0x66, 0x0f, 0x7e, 0x01, 0x66, 0x42,
++  0x0f, 0x7e, 0x4c, 0x01, 0xfc, 0xc3, 0x4d, 0x85, 0xc0, 0x74, 0x1a, 0x49,
++  0x83, 0xf8, 0x02, 0x72, 0x15, 0x44, 0x0f, 0xb7, 0x0a, 0x46, 0x0f, 0xb7,
++  0x54, 0x02, 0xfe, 0x66, 0x44, 0x89, 0x09, 0x66, 0x46, 0x89, 0x54, 0x01,
++  0xfe, 0xc3, 0x44, 0x0f, 0xb6, 0x0a, 0x44, 0x88, 0x09, 0xc3, 0x49, 0x83,
++  0xf8, 0x20, 0x77, 0x13, 0x0f, 0x10, 0x02, 0x42, 0x0f, 0x10, 0x4c, 0x02,
++  0xf0, 0x0f, 0x11, 0x01, 0x42, 0x0f, 0x11, 0x4c, 0x01, 0xf0, 0xc3, 0x49,
++  0x83, 0xf8, 0x40, 0x77, 0x27, 0x0f, 0x10, 0x02, 0x0f, 0x10, 0x4a, 0x10,
++  0x42, 0x0f, 0x10, 0x54, 0x02, 0xe0, 0x42, 0x0f, 0x10, 0x5c, 0x02, 0xf0,
++  0x0f, 0x11, 0x01, 0x0f, 0x11, 0x49, 0x10, 0x42, 0x0f, 0x11, 0x54, 0x01,
++  0xe0, 0x42, 0x0f, 0x11, 0x5c, 0x01, 0xf0, 0xc3, 0xff, 0x25, 0x6e, 0x01,
++  0x00, 0x00, 0x48, 0x89, 0xc8, 0x49, 0x83, 0xf8, 0x10, 0x77, 0x62, 0x49,
++  0x83, 0xf8, 0x08, 0x72, 0x17, 0xf3, 0x0f, 0x7e, 0x02, 0xf3, 0x42, 0x0f,
++  0x7e, 0x4c, 0x02, 0xf8, 0x66, 0x0f, 0xd6, 0x01, 0x66, 0x42, 0x0f, 0xd6,
++  0x4c, 0x01, 0xf8, 0xc3, 0x49, 0x83, 0xf8, 0x04, 0x72, 0x17, 0x66, 0x0f,
++  0x6e, 0x02, 0x66, 0x42, 0x0f, 0x6e, 0x4c, 0x02, 0xfc, 0x66, 0x0f, 0x7e,
++  0x01, 0x66, 0x42, 0x0f, 0x7e, 0x4c, 0x01, 0xfc, 0xc3, 0x4d, 0x85, 0xc0,
++  0x74, 0x1a, 0x49, 0x83, 0xf8, 0x02, 0x72, 0x15, 0x44, 0x0f, 0xb7, 0x0a,
++  0x46, 0x0f, 0xb7, 0x54, 0x02, 0xfe, 0x66, 0x44, 0x89, 0x09, 0x66, 0x46,
++  0x89, 0x54, 0x01, 0xfe, 0xc3, 0x44, 0x0f, 0xb6, 0x0a, 0x44, 0x88, 0x09,
++  0xc3, 0x49, 0x83, 0xf8, 0x20, 0x77, 0x13, 0x0f, 0x10, 0x02, 0x42, 0x0f,
++  0x10, 0x4c, 0x02, 0xf0, 0x0f, 0x11, 0x01, 0x42, 0x0f, 0x11, 0x4c, 0x01,
++  0xf0, 0xc3, 0x49, 0x83, 0xf8, 0x40, 0x77, 0x27, 0x0f, 0x10, 0x02, 0x0f,
++  0x10, 0x4a, 0x10, 0x42, 0x0f, 0x10, 0x54, 0x02, 0xe0, 0x42, 0x0f, 0x10,
++  0x5c, 0x02, 0xf0, 0x0f, 0x11, 0x01, 0x0f, 0x11, 0x49, 0x10, 0x42, 0x0f,
++  0x11, 0x54, 0x01, 0xe0, 0x42, 0x0f, 0x11, 0x5c, 0x01, 0xf0, 0xc3, 0xff,
++  0x25, 0xbf, 0x00, 0x00, 0x00, 0x49, 0x83, 0xf8, 0x40, 0x77, 0x7f, 0x48,
++  0x89, 0xc8, 0x0f, 0xb6, 0xd2, 0x49, 0xb9, 0x01, 0x01, 0x01, 0x01, 0x01,
++  0x01, 0x01, 0x01, 0x49, 0x0f, 0xaf, 0xd1, 0x66, 0x48, 0x0f, 0x6e, 0xc2,
++  0x66, 0x0f, 0x6c, 0xc0, 0x49, 0x83, 0xf8, 0x10, 0x72, 0x24, 0x49, 0x83,
++  0xf8, 0x20, 0x77, 0x0a, 0x0f, 0x11, 0x01, 0x42, 0x0f, 0x11, 0x44, 0x01,
++  0xf0, 0xc3, 0x0f, 0x11, 0x01, 0x0f, 0x11, 0x41, 0x10, 0x42, 0x0f, 0x11,
++  0x44, 0x01, 0xe0, 0x42, 0x0f, 0x11, 0x44, 0x01, 0xf0, 0xc3, 0x49, 0x83,
++  0xf8, 0x08, 0x72, 0x0c, 0x66, 0x0f, 0xd6, 0x01, 0x66, 0x42, 0x0f, 0xd6,
++  0x44, 0x01, 0xf8, 0xc3, 0x49, 0x83, 0xf8, 0x04, 0x72, 0x0c, 0x66, 0x0f,
++  0x7e, 0x01, 0x66, 0x42, 0x0f, 0x7e, 0x44, 0x01, 0xfc, 0xc3, 0x4d, 0x85,
++  0xc0, 0x74, 0x0e, 0x88, 0x11, 0x49, 0x83, 0xf8, 0x02, 0x72, 0x06, 0x66,
++  0x42, 0x89, 0x54, 0x01, 0xfe, 0xc3, 0xff, 0x25, 0x3c, 0x00, 0x00, 0x00,
++  0x66, 0x0f, 0x3a, 0x0a, 0xc0, 0x0b, 0xc3, 0x66, 0x48, 0x0f, 0x7e, 0xc0,
++  0x48, 0x01, 0xc0, 0x48, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0,
++  0xff, 0x48, 0x39, 0xc8, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, 0x90,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++};
+diff --git a/Source/Windows/ARM64EC/IosFastImportsScan.h b/Source/Windows/ARM64EC/IosFastImportsScan.h
+new file mode 100644
+index 0000000..75f7145
+--- /dev/null
++++ b/Source/Windows/ARM64EC/IosFastImportsScan.h
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: MIT
++// Finds, in a mapped x86-64 PE image, the import slots that IosFastImports can shortcut.
++// Plain C++ with no Windows headers so it can be tested on the host.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace IosFastImports {
++enum Func { kTlsGetValue, kMemcpy, kMemmove, kMemset, kTruncf, kFinite, kCount };
++
++inline bool StartsNoCase(const char* Text, const char* Lower) {
++  for (; *Lower; ++Text, ++Lower) {
++    const char C = (*Text >= 'A' && *Text <= 'Z') ? static_cast<char>(*Text + 32) : *Text;
++    if (C != *Lower) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Which shortcut, if any, stands for this import. Only system libraries count.
++inline int Classify(const char* Dll, const char* Name) {
++  const bool Crt = StartsNoCase(Dll, "vcruntime140.dll") || StartsNoCase(Dll, "ucrtbase.dll") || StartsNoCase(Dll, "msvcrt.dll") ||
++                   StartsNoCase(Dll, "api-ms-win-crt-");
++  const bool Kernel = StartsNoCase(Dll, "kernel32.dll") || StartsNoCase(Dll, "kernelbase.dll") ||
++                      StartsNoCase(Dll, "api-ms-win-core-processthreads-");
++  if (Kernel && !std::strcmp(Name, "TlsGetValue")) return kTlsGetValue;
++  if (!Crt) return -1;
++  if (!std::strcmp(Name, "memcpy")) return kMemcpy;
++  if (!std::strcmp(Name, "memmove")) return kMemmove;
++  if (!std::strcmp(Name, "memset")) return kMemset;
++  if (!std::strcmp(Name, "truncf")) return kTruncf;
++  if (!std::strcmp(Name, "_finite")) return kFinite;
++  return -1;
++}
++
++template<typename T>
++inline T Read(const uint8_t* At) {
++  T Value;
++  std::memcpy(&Value, At, sizeof(T));
++  return Value;
++}
++
++// Size of the image if Base holds a plain x86-64 PE, else 0. ARM64EC images also say x86-64, but
++// carry CHPE metadata: their imports are used by native code and must not be touched.
++inline uint32_t PlainX64ImageSize(const uint8_t* Base) {
++  if (Read<uint16_t>(Base) != 0x5a4d) return 0;
++  const uint32_t Pe = Read<uint32_t>(Base + 0x3c);
++  if (Pe > 0x800 || Read<uint32_t>(Base + Pe) != 0x4550 || Read<uint16_t>(Base + Pe + 4) != 0x8664) return 0;
++  const uint8_t* Opt = Base + Pe + 24;
++  if (Read<uint16_t>(Opt) != 0x20b) return 0;
++  const uint32_t Size = Read<uint32_t>(Opt + 56);
++  if (Read<uint32_t>(Opt + 108) > 10) {
++    const uint32_t Config = Read<uint32_t>(Opt + 112 + 10 * 8);
++    if (Config && Config + 0xd0 <= Size && Read<uint32_t>(Base + Config) >= 0xd0 && Read<uint64_t>(Base + Config + 0xc8)) return 0;
++  }
++  return Size;
++}
++
++// Calls Found(Func, Slot, NameRva) for every import slot that has a shortcut. NameRva is what the
++// slot holds while the loader has not filled it yet.
++template<typename Fn>
++inline void Scan(uint8_t* Base, uint32_t Size, Fn&& Found) {
++  const uint8_t* Opt = Base + Read<uint32_t>(Base + 0x3c) + 24;
++  if (Read<uint32_t>(Opt + 108) <= 1) return;
++  const uint32_t Imports = Read<uint32_t>(Opt + 112 + 8);
++  if (!Imports) return;
++  for (uint32_t At = Imports; At + 20 <= Size; At += 20) {
++    const uint32_t Names = Read<uint32_t>(Base + At);
++    const uint32_t Dll = Read<uint32_t>(Base + At + 12);
++    const uint32_t Slots = Read<uint32_t>(Base + At + 16);
++    if (!Dll || !Slots || Dll >= Size) break;
++    if (!Names) continue;
++    for (uint32_t i = 0; Names + i * 8 + 8 <= Size && Slots + i * 8 + 8 <= Size; ++i) {
++      const uint64_t Entry = Read<uint64_t>(Base + Names + i * 8);
++      if (!Entry) break;
++      if ((Entry >> 63) || Entry + 3 >= Size) continue;
++      const int F = Classify(reinterpret_cast<const char*>(Base + Dll), reinterpret_cast<const char*>(Base + Entry + 2));
++      if (F >= 0) {
++        Found(F, reinterpret_cast<uint64_t*>(Base + Slots + i * 8), Entry);
++      }
++    }
++  }
++}
++} // namespace IosFastImports
+diff --git a/Source/Windows/ARM64EC/IosFastImportsStubs.s b/Source/Windows/ARM64EC/IosFastImportsStubs.s
+new file mode 100644
+index 0000000..ab9d6ca
+--- /dev/null
++++ b/Source/Windows/ARM64EC/IosFastImportsStubs.s
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: MIT
++// x86-64 versions of a few tiny functions the game calls millions of times a second.
++// IosFastImports.cpp copies this blob into guest memory and points x64 images' imports at it,
++// so the call stays inside translated code instead of crossing x64 -> ARM64EC and back.
++// Every copy loads all of its source before storing, so overlap (memmove) is safe.
++// Assemble with make-fast-imports-blob.sh, which regenerates IosFastImportsBlob.h.
++.intel_syntax noprefix
++.text
++
++.globl s_tls_get_value
++s_tls_get_value:
++  cmp ecx, 64
++  jae 1f
++  mov eax, ecx
++  mov dword ptr gs:[0x68], 0          // SetLastError(ERROR_SUCCESS), as kernelbase does
++  mov rax, qword ptr gs:[rax*8+0x1480] // TEB->TlsSlots[index]
++  ret
++1:
++  jmp qword ptr [rip+slot_tls]
++
++.macro COPY name, slot
++.globl \name
++\name:
++  mov rax, rcx
++  cmp r8, 16
++  ja 4f
++  cmp r8, 8
++  jb 1f
++  movq xmm0, qword ptr [rdx]
++  movq xmm1, qword ptr [rdx+r8-8]
++  movq qword ptr [rcx], xmm0
++  movq qword ptr [rcx+r8-8], xmm1
++  ret
++1:
++  cmp r8, 4
++  jb 2f
++  movd xmm0, dword ptr [rdx]
++  movd xmm1, dword ptr [rdx+r8-4]
++  movd dword ptr [rcx], xmm0
++  movd dword ptr [rcx+r8-4], xmm1
++  ret
++2:
++  test r8, r8
++  jz 3f
++  cmp r8, 2
++  jb 7f
++  movzx r9d, word ptr [rdx]
++  movzx r10d, word ptr [rdx+r8-2]
++  mov word ptr [rcx], r9w
++  mov word ptr [rcx+r8-2], r10w
++3:
++  ret
++7:
++  movzx r9d, byte ptr [rdx]
++  mov byte ptr [rcx], r9b
++  ret
++4:
++  cmp r8, 32
++  ja 5f
++  movups xmm0, [rdx]
++  movups xmm1, [rdx+r8-16]
++  movups [rcx], xmm0
++  movups [rcx+r8-16], xmm1
++  ret
++5:
++  cmp r8, 64
++  ja 6f
++  movups xmm0, [rdx]
++  movups xmm1, [rdx+16]
++  movups xmm2, [rdx+r8-32]
++  movups xmm3, [rdx+r8-16]
++  movups [rcx], xmm0
++  movups [rcx+16], xmm1
++  movups [rcx+r8-32], xmm2
++  movups [rcx+r8-16], xmm3
++  ret
++6:
++  jmp qword ptr [rip+\slot]
++.endm
++
++COPY s_memcpy, slot_memcpy
++COPY s_memmove, slot_memmove
++
++.globl s_memset
++s_memset:
++  cmp r8, 64
++  ja 9f
++  mov rax, rcx
++  movzx edx, dl
++  movabs r9, 0x0101010101010101
++  imul rdx, r9
++  movq xmm0, rdx
++  punpcklqdq xmm0, xmm0
++  cmp r8, 16
++  jb 2f
++  cmp r8, 32
++  ja 1f
++  movups [rcx], xmm0
++  movups [rcx+r8-16], xmm0
++  ret
++1:
++  movups [rcx], xmm0
++  movups [rcx+16], xmm0
++  movups [rcx+r8-32], xmm0
++  movups [rcx+r8-16], xmm0
++  ret
++2:
++  cmp r8, 8
++  jb 3f
++  movq qword ptr [rcx], xmm0
++  movq qword ptr [rcx+r8-8], xmm0
++  ret
++3:
++  cmp r8, 4
++  jb 4f
++  movd dword ptr [rcx], xmm0
++  movd dword ptr [rcx+r8-4], xmm0
++  ret
++4:
++  test r8, r8
++  jz 5f
++  mov byte ptr [rcx], dl
++  cmp r8, 2
++  jb 5f
++  mov word ptr [rcx+r8-2], dx
++5:
++  ret
++9:
++  jmp qword ptr [rip+slot_memset]
++
++.globl s_truncf
++s_truncf:
++  roundss xmm0, xmm0, 0x0b
++  ret
++
++.globl s_finite
++s_finite:
++  movq rax, xmm0
++  add rax, rax                        // drop the sign bit
++  movabs rcx, 0xffe0000000000000
++  cmp rax, rcx                        // below: the exponent is not all ones
++  setb al
++  movzx eax, al
++  ret
++
++.p2align 3
++slot_tls:     .quad 0
++slot_memcpy:  .quad 0
++slot_memmove: .quad 0
++slot_memset:  .quad 0
++.globl s_end
++s_end:
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 8e8d7f6..346daae 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -702,9 +702,28 @@ DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemo
+   b.hs end
+   adrp x17, NtDllRedirectionLUT
+   ldr x17, [x17, #:lo12:NtDllRedirectionLUT]
+-  ldr w11, [x17, x16, lsl #2]
+-  add x11, x11, x9
++  ldr w16, [x17, x16, lsl #2]
++  cbz w16, end  // not a fast-forward thunk (already native): leave the target alone
++  add x11, x16, x9
++  ret
+ end:
++  // Outside the LUT: if the target is an x64 fast-forward thunk (48 8b c4 48 89 58 20 55 5d e9
++  // rel32) go to the native function behind it. With signed code nothing else can catch it.
++  ldr x16, [x11]
++  movz x17, #0x8b48
++  movk x17, #0x48c4, lsl #16
++  movk x17, #0x5889, lsl #32
++  movk x17, #0x5520, lsl #48
++  cmp x16, x17
++  b.ne 1f
++  ldrh w16, [x11, #8]
++  movz w17, #0xe95d
++  cmp w16, w17
++  b.ne 1f
++  ldursw x16, [x11, #10]
++  add x11, x11, x16
++  add x11, x11, #14
++1:
+   ret
+ 
+   // Expects target address in x0, and the SP to set in x1
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 010ec10..e81d6e6 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -39,6 +39,7 @@ $end_info$
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
+ #include "Common/ImageTracker.h"
++#include "IosFastImports.h"
+ #include "Common/InvalidationTracker.h"
+ #include "Common/Threads.h"
+ #include "Common/OvercommitTracker.h"
+@@ -658,6 +659,7 @@ void QueuePendingImageMap(uint64_t Address) {
+ }
+ 
+ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
++  IosFastImports::Forget(Address);
+   ImageTracker->HandleImageUnmap(Address, Size);
+ }
+ } // namespace
+@@ -1642,6 +1644,8 @@ public:
+   }
+ 
+   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    // Every block passes here before it is compiled or loaded from the disk cache.
++    IosFastImports::Notice(Address);
+     auto Result = ImageTracker->LookupExecutableFileSection(Address);
+ #ifdef FEX_IOS_HOST
+     if (!Result.has_value()) {
+@@ -2527,6 +2531,22 @@ NTSTATUS ProcessInit() {
+   }
+   ImageTracker.emplace(*CTX, false);
+ 
++  // Guest memory for the import shortcuts. It only has to be executable to FEX's range tracker:
++  // the host never runs it, FEX translates it.
++  if (const char* Fast = getenv("MADEIRA_FAST_IMPORTS"); !(Fast && strcmp(Fast, "0") == 0)) {
++    void* Page = nullptr;
++    SIZE_T Size = IosFastImports::StubBytes();
++    if (!NtAllocateVirtualMemoryNative(NtCurrentProcess(), &Page, 0, &Size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) {
++      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Page), Size, PAGE_EXECUTE_READ);
++      // Imports are only redirected once the copies are known to be runnable.
++      if (InvalidationTracker->QueryExecutableRange(reinterpret_cast<uint64_t>(Page)).Size) {
++        IosFastImports::Init(Page);
++      } else {
++        LogMan::Msg::EFmt("[fast-imports] off: {:#x} could not be marked executable", reinterpret_cast<uint64_t>(Page));
++      }
++    }
++  }
++
+   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
+   HandleImageMap(reinterpret_cast<uint64_t>(MainModule), true);
+ 
+@@ -2876,7 +2896,20 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+             (((Ml1018Insn & Ml1018LdaxrMask) == Ml1018StlrInst) ||
+              ((Ml1018Insn & Ml1018Rcpc2Mask) == Ml1018StlurInst));
+ 
+-        if (Ml1018IsByteRelStore) {
++        if (Ml1018IsByteRelStore && !CTX->IsAddressInCodeBuffer(Thread, SmcPc)) {
++          /* AOT: signed code cannot be rewritten (the rewrite below faulted on it and ended the program). Do the
++           * store here, as the rewritten code would: a barrier, then a plain byte store that Wine completes. */
++          const uint32_t Rt = Ml1018Insn & 0x1f, Rn = (Ml1018Insn >> 5) & 0x1f;
++          const int32_t Offset = (Ml1018Insn & Ml1018Rcpc2Mask) == Ml1018StlurInst ? static_cast<int32_t>(Ml1018Insn) << 11 >> 23 : 0;
++          const uint64_t* X = reinterpret_cast<const uint64_t*>(&NativeContext->X0);
++          std::atomic_thread_fence(std::memory_order_seq_cst);
++          *reinterpret_cast<volatile uint8_t*>(X[Rn] + Offset) = Rt == 31 ? 0 : static_cast<uint8_t>(X[Rt]);
++          NativeContext->Pc = SmcPc + 4;
++          static std::atomic<uint32_t> Count;
++          if (Count.fetch_add(1, std::memory_order_relaxed) < 8) {
++            LogMan::Msg::EFmt("[smc-byte] signed code: stored byte for {:08X} at pc {:X} (fault {:X})", Ml1018Insn, SmcPc, FaultAddress);
++          }
++        } else if (Ml1018IsByteRelStore) {
+           /* ml1065: ml1018 retried the SAME stlrb and relied on the page having become
+            * writable. On iOS it never does (the mapping stays RX; plain stores into it
+            * are emulated by Wine's Mach handler, but that emulator covers STR/STRB, not
+diff --git a/Source/Windows/ARM64EC/make-fast-imports-blob.sh b/Source/Windows/ARM64EC/make-fast-imports-blob.sh
+new file mode 100644
+index 0000000..92a8139
+--- /dev/null
++++ b/Source/Windows/ARM64EC/make-fast-imports-blob.sh
+@@ -0,0 +1,20 @@
++#!/bin/bash
++# Assemble IosFastImportsStubs.s into IosFastImportsBlob.h.
++set -eu
++D="$(cd "$(dirname "$0")" && pwd)"
++T="$D/../../../../toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
++[ -d "$T" ] || T="$D/../../../../../toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
++O="$(mktemp -d)"
++"$T/clang" -target x86_64-w64-mingw32 -msse4.1 -c "$D/IosFastImportsStubs.s" -o "$O/s.obj"
++"$T/llvm-objcopy" --dump-section .text="$O/s.bin" "$O/s.obj"
++{
++  echo "// Generated by make-fast-imports-blob.sh from IosFastImportsStubs.s. Do not edit."
++  echo "#pragma once"
++  "$T/llvm-nm" "$O/s.obj" | while read -r addr type name; do
++    case "$name" in s_*|slot_*) printf 'constexpr uint32_t kOff_%s = 0x%x;\n' "$name" "$((16#$addr))";; esac
++  done
++  echo "constexpr unsigned char kFastImportsBlob[] = {"
++  xxd -i < "$O/s.bin"
++  echo "};"
++} > "$D/IosFastImportsBlob.h"
++rm -r "$O"

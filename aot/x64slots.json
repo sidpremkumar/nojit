@@ -1,0 +1,326 @@
+{
+"ak3daudiobedmixer.dll": [
+486136610816,
+196608
+],
+"akaudioinput.dll": [
+486136807424,
+196608
+],
+"akcompressor.dll": [
+486137004032,
+196608
+],
+"akdelay.dll": [
+486137200640,
+196608
+],
+"akexpander.dll": [
+486137397248,
+196608
+],
+"akflanger.dll": [
+486137593856,
+196608
+],
+"akgain.dll": [
+486137790464,
+196608
+],
+"akguitardistortion.dll": [
+486137987072,
+196608
+],
+"akharmonizer.dll": [
+486138183680,
+262144
+],
+"akmatrixreverb.dll": [
+486138445824,
+262144
+],
+"akmotion.dll": [
+486138707968,
+262144
+],
+"akparametriceq.dll": [
+486138970112,
+196608
+],
+"akpeaklimiter.dll": [
+486139166720,
+196608
+],
+"akpitchshifter.dll": [
+486139363328,
+196608
+],
+"akrecorder.dll": [
+486139559936,
+196608
+],
+"akreflect.dll": [
+486139756544,
+393216
+],
+"akroomverb.dll": [
+486140149760,
+262144
+],
+"aksilencegenerator.dll": [
+486140411904,
+131072
+],
+"aksinetone.dll": [
+486140542976,
+196608
+],
+"aksoundenginedll.dll": [
+486140739584,
+1835008
+],
+"aksoundseedair.dll": [
+486142574592,
+262144
+],
+"akstereodelay.dll": [
+486142836736,
+196608
+],
+"aksynthone.dll": [
+486143033344,
+196608
+],
+"aktimestretch.dll": [
+486143229952,
+262144
+],
+"aktonegen.dll": [
+486143492096,
+196608
+],
+"aktremolo.dll": [
+486143688704,
+196608
+],
+"amd_fidelityfx_framegeneration_dx12.dll": [
+486143885312,
+38273024
+],
+"amd_fidelityfx_upscaler_dx12.dll": [
+486182158336,
+22413312
+],
+"aom.dll": [
+486204571648,
+10027008
+],
+"audio64.dll": [
+486214598656,
+327680
+],
+"auro.dll": [
+486214926336,
+2621440
+],
+"boost_atomic-vc142-mt-x64-1_70.dll": [
+486217547776,
+65536
+],
+"boost_chrono-vc142-mt-x64-1_70.dll": [
+486217613312,
+65536
+],
+"boost_iostreams-vc142-mt-x64-1_70.dll": [
+486217678848,
+131072
+],
+"boost_program_options-vc142-mt-x64-1_70.dll": [
+486217809920,
+458752
+],
+"boost_python39-vc142-mt-x64-1_70.dll": [
+486218268672,
+262144
+],
+"boost_regex-vc142-mt-x64-1_70.dll": [
+486218530816,
+851968
+],
+"boost_system-vc142-mt-x64-1_70.dll": [
+486219382784,
+65536
+],
+"boost_thread-vc142-mt-x64-1_70.dll": [
+486219448320,
+131072
+],
+"chrome_elf.dll": [
+486219579392,
+1245184
+],
+"chromehtml.dll": [
+486220824576,
+1703936
+],
+"crashhandler64.dll": [
+486222528512,
+1769472
+],
+"dav1d.dll": [
+486224297984,
+3276800
+],
+"dbghelp.dll": [
+486445744128,
+2031616
+],
+"discord_partner_sdk.dll": [
+486227574784,
+12582912
+],
+"dvp.dll": [
+486240157696,
+262144
+],
+"eossdk-win64-shipping.dll": [
+486240419840,
+19791872
+],
+"filesystem_stdio.dll": [
+486260211712,
+327680
+],
+"gameoverlayrenderer64.dll": [
+486260539392,
+1769472
+],
+"gameoverlayui.dll": [
+486262308864,
+5898240
+],
+"gfsdk_aftermath_lib.x64.dll": [
+486268207104,
+1572864
+],
+"izotope.dll": [
+486269779968,
+589824
+],
+"libavif-16.dll": [
+486270369792,
+983040
+],
+"libegl.dll": [
+486271352832,
+458752
+],
+"libglesv2.dll": [
+486271811584,
+13238272
+],
+"libogg_64.dll": [
+486285049856,
+131072
+],
+"libvorbis_64.dll": [
+486285180928,
+1769472
+],
+"libvorbisfile_64.dll": [
+486286950400,
+65536
+],
+"masteringsuite.dll": [
+486287015936,
+327680
+],
+"mcdsp.dll": [
+486287343616,
+393216
+],
+"nvngx_deepdvc.dll": [
+486287736832,
+3276800
+],
+"nvngx_dlss.dll": [
+486291013632,
+51904512
+],
+"nvngx_dlssg.dll": [
+486342918144,
+7667712
+],
+"openimagedenoise.dll": [
+486350585856,
+49872896
+],
+"sl.common.dll": [
+486400458752,
+786432
+],
+"sl.deepdvc.dll": [
+486401245184,
+196608
+],
+"sl.dlss_g.dll": [
+486401441792,
+458752
+],
+"sl.interposer.dll": [
+486401900544,
+589824
+],
+"sl.pcl.dll": [
+486402490368,
+196608
+],
+"sl.reflex.dll": [
+486402686976,
+262144
+],
+"steam_api64.dll": [
+486402949120,
+327680
+],
+"steamclient64.dll": [
+486403276800,
+25952256
+],
+"steamoverlayvulkanlayer64.dll": [
+486429229056,
+393216
+],
+"tbb.dll": [
+486429622272,
+458752
+],
+"tbb12.dll": [
+486430081024,
+327680
+],
+"tier0_s64.dll": [
+486430408704,
+1703936
+],
+"vgui2_s.dll": [
+486432112640,
+4259840
+],
+"video64.dll": [
+486436372480,
+6946816
+],
+"vklayer_steam_fossilize64.dll": [
+486443319296,
+655360
+],
+"vstdlib_s64.dll": [
+486443974656,
+851968
+],
+"xaudio2_9redist.dll": [
+486444826624,
+917504
+]
+}
