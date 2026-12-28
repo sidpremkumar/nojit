@@ -28,6 +28,8 @@ a game. `GAME=<id>` picks the folder; without it the scripts use `palworld`. The
 
 ## Add your game
 
+This repo is meant to be built on: make an app for your own game, write your own agent skill, and send either back. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 Copy the template, fill it in, build:
 
 ```bash

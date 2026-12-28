@@ -1,7 +1,12 @@
 # Contributing
 
-We want new games. If you get another Windows game running this way, or get stuck
-half way, both are worth sharing. A write-up of what stopped you helps the next person.
+This repo is meant to be built on. Palworld was the first game; make your own.
+
+- **Make an app for your game.** One folder under `games/`, one settings file, then build.
+- **Write your own skill.** The agent skills in `.claude/skills/` say how to add a game, what
+  to measure and what to speed up. Add what you learn, or write a new one.
+- **Send it back.** A new game, a fix, a skill, or a write-up of where you got stuck. All of
+  it helps the next person. Getting stuck half way is worth sharing too.
 
 ## Add or propose a game
 
