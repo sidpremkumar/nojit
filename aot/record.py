@@ -73,6 +73,18 @@ if sys.argv[1] == '--library':
     index, done, pos, patched, asked, aside = {}, set(), 0, 0, 0, []
     path = os.path.join(os.path.dirname(sys.argv[2]), '..', 'unaligned.json')
     fixes = json.load(open(path)) if os.path.exists(path) else {}
+    # Plain loads and stores in place of the ordered ones the translator emits (aot/plain.c): about a tenth faster on Apple chips.
+    # PLAIN=0 keeps the code as recorded (try that first if a game misbehaves between threads), 1 only loads, 2 only stores, 3 both (default).
+    plain_mode, plained = int(os.environ.get('PLAIN', '3')), 0
+    if plain_mode:
+        import ctypes, subprocess, tempfile
+        lib = os.path.join(tempfile.gettempdir(), 'aot-plain-%d.dylib' % os.getpid())
+        subprocess.run(['xcrun', 'clang', '-O2', '-dynamiclib', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'plain.c'), '-o', lib], check=True)
+        _pl = ctypes.CDLL(lib).plain_block; _pl.restype = ctypes.c_long; os.unlink(lib)
+        def plain(body, e):
+            n = len(body) // 4
+            offs = (ctypes.c_uint64 * (len(e) // 2))(*e[1::2])
+            return _pl((ctypes.c_char * len(body)).from_buffer(body), n, offs, len(offs), plain_mode, ctypes.create_string_buffer(n), (ctypes.c_long * (n + 1))())
     with open(sys.argv[3] + '.code', 'wb') as out:
         for pos, (rip, _, code, size, e, _) in layout(d):
             done.add(rip)
@@ -86,6 +98,8 @@ if sys.argv[1] == '--library':
                     aside.append((pos + at, did))
             if os.environ.get('ASK') != '1':
                 asked += unasked(body, e, rip)
+            if plain_mode:
+                plained += plain(body, e)
             out.write(body + bytes(-size % 16))
         pos = out.tell()
     try:
@@ -112,7 +126,7 @@ if sys.argv[1] == '--library':
         print('%s: %s' % (os.path.basename(sys.argv[2]), e))
     flat = [v for item in sorted(index.items()) for v in item]
     open(sys.argv[3] + '.index', 'wb').write(struct.pack('<%dQ' % len(flat), *flat))
-    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked))
+    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained))
     sys.exit()
 
 folder, name = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'new'

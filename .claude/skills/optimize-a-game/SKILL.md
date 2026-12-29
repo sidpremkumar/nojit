@@ -56,6 +56,16 @@ Processor:
 - Main game thread marked time-critical: on the fast cores all the time instead of three
   quarters. A few percent at most.
 - A thread read the clock 5 million times a second; `MADEIRA_QPC_SPIN_RELIEF` makes it nap.
+- Plain loads and stores (`aot/plain.c`, on by default, `PLAIN=0` turns it off). The
+  translator emits "ordered" loads and stores (ldapur, stlur, ldapr, stlr) so threads see
+  memory in x64's order. On Apple chips those cost the same as plain ones except when a value
+  is stored and read straight back: the chip forwards a plain store for free, the ordered
+  kind waits about 5 cycles (0.7 vs 2.0 ns in a test loop on a Mac). x64 code spills to the
+  stack all the time. Swapping them at build time, about 33 million places: crowd on a hot
+  16 Pro Max 25.5 → 28.8 and 28.0 fps, energy per frame 52 → 44 and 35 mJ. Lock-prefixed
+  instructions keep their atomic translations. Three five-minute crowd runs without a crash;
+  a game with hand-rolled lock-free code could still break, so try `PLAIN=0` first if
+  threads misbehave.
 
 ## 3. Things that did nothing
 
@@ -105,9 +115,20 @@ Heat is the long-run limit: iOS cuts the fast cores from about 3.9 to 1.3 GHz. E
 savings can show nothing on a rested phone and a lot on a hot one. Measure energy per
 frame (`perframe.py`) and read the `[heat]` lines.
 
+A long rest does not buy much. After 25 minutes of rest, the crowd ran at 44–49 fps for
+about 40 seconds, then iOS said "hot" and it settled near 29. The whole phone draws 6–9 W
+in play (`build/pg-dl/power.sh` style: `idevicediagnostics ioregentry AppleSmartBattery`,
+key `SystemLoad`, in mW); the processor is only about 1.5–2.3 W of that, and once hot the
+graphics chip sits near 88% busy. So less graphics work is worth more than faster code
+for long sessions. Charging was not the cause (battery full, not charging).
+
 ## 7. First-visit stutters
 
-Short drops when entering new areas are still open for the first game; the write-up does
+Found for the first game: its autosave (every 30 s) makes 20–40 file calls on the main
+thread at 1.5–2.5 ms each, one 70–90 ms frame each time. Not fixed yet. Shaders were ruled
+out (no new shaders or pipelines in the long frames).
+
+Larger drops when entering new areas are still open for the first game; the write-up does
 not prove a cause. Candidates are shaders compiled on first use and code reached for the
 first time. Measure before choosing, and add the cause here when found.
 
