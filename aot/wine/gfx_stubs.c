@@ -21,6 +21,10 @@ __attribute__((constructor)) static void srv_switches(void) {
   const char *v;
   if ((v = getenv("MADEIRA_SRV_DIRECT")) && *v) g_madeira_srv_direct = atoi(v);
   if ((v = getenv("MADEIRA_SRV_IDLE_US")) && *v) g_madeira_srv_idle_us = atoi(v);
+  /* Every file the services thread opens is given its full name. The old way (realpath) walks the path folder by folder, about 2 ms
+   * for a save file deep in the prefix against 0.02 ms for the open itself; asking the open file for its name is one call.
+   * That made a 0.15 s frame out of every autosave (45 opens). MADEIRA_SRV_FGETPATH=0 puts the old way back. */
+  g_madeira_srv_fgetpath = !((v = getenv("MADEIRA_SRV_FGETPATH")) && *v == '0');
 }
 __attribute__((weak)) double madeira_gpu_meter_busy_seconds(void) { return 0; }
 __attribute__((weak)) unsigned long long madeira_gpu_meter_cmdbufs(void) { return 0; }

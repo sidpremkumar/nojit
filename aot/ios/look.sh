@@ -35,7 +35,7 @@ lim 170 bash build/pg-dl/go.sh noinstall > $O/$N.play 2>&1 || { echo "$N: did no
 for i in $(seq 1 24); do sleep 3; bash aot/ios/tap.sh - - $O/$N.w.png
   python3 "$GAME_FOLDER/screen.py" inworld $O/$N.w.png 2>/dev/null && ok=1 && break; done
 [ "${ok:-}" ] || { echo "$N: the world never showed"; exit 1; }
-sleep 20; bash build/pg-dl/follow.sh 1 0 > /dev/null 2>&1; cp build/pg-dl/nowc.png $O/$N.png; cp build/pg-dl/u/Documents/wine-log.txt $O/$N.log
+sleep 20; bash build/pg-dl/follow.sh 1 0 > /dev/null 2>&1; cp ${WORK:-build/pg-dl}/nowc.png $O/$N.png; cp ${WORK:-build/pg-dl}/u/Documents/wine-log.txt $O/$N.log
 python3 - $O/$N "$SET" "$LV" <<'P'
 import sys,re
 from PIL import Image

@@ -39,7 +39,7 @@ export PHONE APP_ID
 # MOVES="68:4000 87:5000": more steps, each a Windows key (87 forward, 68 right, 65 left, 83 back) and how many ms; a picture after each (SHOT=mid: while it moves);
 #   look:400 turns the camera, hit:30 taps Hit 30 times. In-between frames are on in the app: ENV='{"MADEIRA_FRAMEGEN":"0"}' measures without them.
 i=0; for m in ${MOVES:-}; do i=$((i + 1)); case $m in look:*) WAIT=2 bash aot/ios/tap.sh "move ${m#*:}" 0 $O/$N.m$i.png; continue;; hit:*) WAIT=$((${m#*:} / 4 + 2)) bash aot/ios/tap.sh "hit ${m#*:}" 0 $O/$N.m$i.png; continue;; esac; WAIT=$([ "${SHOT:-}" = mid ] && echo 2 || echo $((${m#*:} / 1000 + 2))) bash aot/ios/tap.sh key:${m%:*} ${m#*:} $O/$N.m$i.png; done
-sleep $((${WALK:-0} / 1000 + ${SECS:-60})); bash build/pg-dl/follow.sh 1 0 > /dev/null 2>&1; cp build/pg-dl/nowc.png $O/$N.png; cp build/pg-dl/u/Documents/wine-log.txt $O/$N.log
+sleep $((${WALK:-0} / 1000 + ${SECS:-60})); bash build/pg-dl/follow.sh 1 0 > /dev/null 2>&1; cp ${WORK:-build/pg-dl}/nowc.png $O/$N.png; cp ${WORK:-build/pg-dl}/u/Documents/wine-log.txt $O/$N.log
 python3 - $O/$N.log "$N" "${WORLD:-normal}" "$2" "${3:-}" "${SECS:-60}" <<'P'
 import sys,re,time
 f,n,w,lv,st,secs=sys.argv[1:]; b=open(f,'rb').read()

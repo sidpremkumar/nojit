@@ -1,6 +1,10 @@
 // iPhone test app: runs a small Windows D3D11 program with no JIT, on signed
 // Windows code, drawing to the screen through DXMT and Metal.
 #import <UIKit/UIKit.h>
+#import <sys/xattr.h>
+#import <sys/stat.h>
+#import <dirent.h>
+#import <fcntl.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <ReplayKit/ReplayKit.h>
@@ -298,6 +302,27 @@ static void* Run(void*) {
   setenv("WINEDLLPATH", Bundle.UTF8String, 1);
   setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler,trace+loaddll", 1);   // as Madeira; err+virtual is chatter
   setenv("MADEIRA_WIN32U", "1", 1);
+  // MADEIRA_FS_BENCH=1: how long iOS itself takes for the file calls a save makes (open, stat, list, make, rename), in the app's own folder.
+  if (getenv("MADEIRA_FS_BENCH")) {
+    NSString* D = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"fsbench"];
+    const char* d = D.fileSystemRepresentation; char f[1024], g[1024]; struct stat st; mkdir(d, 0755);
+    snprintf(f, sizeof f, "%s/a.bin", d); snprintf(g, sizeof g, "%s/b.bin", d); int fd = open(f, O_CREAT | O_WRONLY, 0644); write(fd, f, 512); close(fd);
+    #define FSB(name, body) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); for (int i = 0; i < 200; i++) { body; } dprintf(2, "[fsbench] %-28s %.3f ms each\n", name, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 200 / 1e6); }
+    FSB("open + close, existing file", close(open(f, O_RDONLY)));
+    FSB("open + close, folder", close(open(d, O_RDONLY)));
+    FSB("stat", stat(f, &st));
+    FSB("open that fails", open(g, O_RDONLY));
+    FSB("list folder", { DIR* x = opendir(d); while (readdir(x)) {} closedir(x); });
+    FSB("create + close + delete", { close(open(g, O_CREAT | O_WRONLY, 0644)); unlink(g); });
+    FSB("rename there and back", { rename(f, g); rename(g, f); });
+    FSB("make + remove folder", { mkdir(g, 0755); rmdir(g); });
+    FSB("getxattr", getxattr(f, "user.DOSATTRIB", g, 64, 0, 0));
+    unlink(f); rmdir(d);
+  }
+  // Sound: without this iOS gives the app the "ambient" kind of sound, which the silent switch mutes; a game should play like a video does.
+  { NSError* E = nil; AVAudioSession* A = [AVAudioSession sharedInstance];
+    BOOL Ok = [A setCategory:AVAudioSessionCategoryPlayback error:&E] && [A setActive:YES error:&E];
+    dprintf(2, "[app] sound session %s, volume %.2f%s%s\n", Ok ? "on" : "FAILED", A.outputVolume, E ? ": " : "", E ? E.localizedDescription.UTF8String : ""); }
   // The game's own defaults (SCREEN_W, SCREEN_H, DEFAULT_CVARS, MESH_PIXELS in games/<id>/game.env); the launch environment still wins.
   // Palworld: what measured best on the iPhone 16 Pro Max (docs/bench.tsv). The screen is 960 x 540 with the 3D world drawn at 60 % of that
   // and scaled up by the game; the game only accepts its scale while running (madeira_cvars.h). Motion blur smeared everything that moved.
@@ -335,7 +360,13 @@ static void* Run(void*) {
     setenv("MADEIRA_SWAP_COVERAGE", "broad", 1);
     setenv("MADEIRA_SWAP_MIN_KB", "1024", 1);
   }
-  setenv("DXMT_CONFIG", "d3d11.mipClampBC=1", 1);
+  // Textures are made without their sharpest level to save memory (d3d11.mipClampBC=1). On a phone with more memory the game moves
+  // textures between sizes far more often, and with the sharpest level gone some of those moves leave a level empty: black ground in a
+  // ring around the player (seen on a 12 GB phone, about 330 empty levels in one minute against 3 on the 8 GB one). So 10 GB and up
+  // keeps every level. MADEIRA_MIP_CLAMP=0 or 1 in the launch environment decides for a test.
+  { const char* V = getenv("MADEIRA_MIP_CLAMP"); BOOL Clamp = V && *V ? *V != '0' : NSProcessInfo.processInfo.physicalMemory < 10ull << 30;
+    dprintf(2, "[app] textures %s their sharpest level\n", Clamp ? "lose" : "keep");
+    setenv("DXMT_CONFIG", Clamp ? "d3d11.mipClampBC=1" : "d3d11.mipClampBC=0", 1); }
   wineserver_set_nls_dir([Bundle stringByAppendingPathComponent:@"nls"].UTF8String);
   wineserver_log_set_file([Docs stringByAppendingPathComponent:@"wine-log.txt"].UTF8String);
   pthread_attr_t A;
@@ -452,7 +483,8 @@ static void* Run(void*) {
   // lay the test screen out for the upright size either way.
   CGSize Full = Scene ? ((UIWindowScene*)Scene).coordinateSpace.bounds.size : CGSizeMake(390, 844);
   CGFloat W = MIN(Full.width, Full.height), H = MAX(Full.width, Full.height);
-  Game = [[GameView alloc] initWithFrame:CGRectMake(0, 60, W, W * 9 / 16)];
+  CGFloat Top = W * 1.6 > H ? 160 : 60;      // a nearly square (unfolded) screen shows its clock at the side, lower down: stay under it
+  Game = [[GameView alloc] initWithFrame:CGRectMake(0, Top, W, W * 9 / 16)];
   Game.backgroundColor = UIColor.darkGrayColor;
   CAMetalLayer* Layer = (CAMetalLayer*)Game.layer;
   Layer.device = MTLCreateSystemDefaultDevice();
@@ -463,7 +495,7 @@ static void* Run(void*) {
   Game.userInteractionEnabled = winios_post_touch_down != nullptr;
   [C.view addSubview:Game];
   CGRect Below = CGRectMake(0, 0, W, 0);
-  Below.origin.y = 60 + W * 9 / 16;
+  Below.origin.y = Top + W * 9 / 16;
   Below.size.height = 70;      // progress text; the touch controls are under it
   View = [[UITextView alloc] initWithFrame:Below];
   View.backgroundColor = UIColor.blackColor;

@@ -156,6 +156,29 @@ Larger drops when entering new areas are still open for the first game; the writ
 not prove a cause. Candidates are shaders compiled on first use and code reached for the
 first time. Measure before choosing, and add the cause here when found.
 
+## 7b. Stutters, sound and wrong pictures found on 2026-12-29
+
+- **Log every long frame with its cause** (`MADEIRA_HITCH_MS=60`): each `[hitch]` line says how long, new shaders and textures, waits on the
+  Windows-services thread, and the main thread's file calls by kind. Put them on a timeline: a long frame that comes back at a fixed
+  period is one cause. Palworld had one every 30 s, its autosave.
+- **File opens were 80 times slower than iOS itself.** iOS opens a file in 0.02 ms; an open through the Windows layer took 2 ms. The services
+  thread named every opened file with `realpath`, which walks the path folder by folder. One call on the open file does the same
+  (`MADEIRA_SRV_FGETPATH`, now on by default in `aot/wine/gfx_stubs.c`): 2 ms became 0.3 to 0.5 ms and the autosave frame went from about 190 ms
+  to about 100 ms (iPhone 16 Pro Max, calm world). `MADEIRA_FS_BENCH=1` prints what iOS itself needs for each kind of file call.
+  Still slow: folder listings, about 3 ms each.
+- **Answering service requests on the asking thread (`MADEIRA_SRV_DIRECT=2`) did not make file opens faster.** The time was in the work, not the hand-off.
+- **No sound with the silent switch on:** the app has to ask iOS for the "playback" kind of sound session (`aot/ios/gfx_app.mm`). The game's
+  sound was reaching the phone all along; the log's `[ios_audio] ... peak=` shows whether a stream carries sound.
+- **Black ground in a ring around the player, on a phone with more memory:** textures are made without their sharpest level to save memory
+  (`d3d11.mipClampBC=1`). When the game moves a texture to a bigger size, the copy of the missing level leaves a level empty. The log counts
+  them: `[bc-stream] ... lost=`. An 8 GB phone lost 3 in a minute, a 12 GB phone 330. Phones with 10 GB and more now keep every level
+  (about 700 MB more memory). `MADEIRA_MIP_CLAMP=0|1` decides for a test.
+- **More graphics on a faster phone:** at 960 x 540 the picture scale (60 to 100 %) and light extras cost nothing in the crowd, because the
+  main thread is the limit. 1280 x 720 at full scale made the graphics chip the limit (89 % busy, 27 fps against 40).
+- **Did nothing:** smaller physics search groups (`p.AABBMaxChildrenInLeaf=40`, three pairs of runs, no difference).
+- **Two phones at once:** give each its own working folder (`WORK=...` for `bench.sh`); run a batch as one script, never as jobs that wait with
+  `pgrep -f` on a name that is in their own command line.
+
 ## 8. What we would try next
 
 **Whole-function translation** (untested). Code is translated block by block today, with
