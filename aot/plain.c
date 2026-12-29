@@ -8,14 +8,56 @@
 #include <stdlib.h>
 #include <string.h>
 
-// code: the block, n words. entries: byte offsets where it can be entered. mode: 1 loads, 2 stores, 3 both.
+// Short addresses. The translator works an address out into a spare register and then loads or stores through it:
+//   add x6, x20, #0x118 ; ldur x26, [x6]          or          mov w6, #0x10d0 ; add x6, x29, x6 ; ldur x27, [x6]
+// The load can name the address itself (ldr x26, [x20, #0x118]) and then no longer waits for the add. The add stays, so the
+// spare register holds what it held; only the load or store changes. Never when something jumps to the load, or between.
+static int unscaled0(uint32_t w, unsigned t) {      // ldur/stur family through [xT] with no offset; not a prefetch
+  if ((w & 0x3b200c00) != 0x38000000 || ((w >> 5) & 31) != t || ((w >> 12) & 0x1ff)) return 0;
+  if ((w >> 30) == 3 && !(w & (1u << 26)) && ((w >> 22) & 3) == 2) return 0;
+  return 1;
+}
+static uint32_t with_offset(uint32_t w, unsigned base, uint64_t imm) {      // 0: cannot be written that way
+  unsigned v = (w >> 26) & 1, opc = (w >> 22) & 3, size = w >> 30, scale = (v && (opc & 2)) ? 4 : size;
+  if (v && (opc & 2) && size) return 0;
+  if (!(imm & ((1ull << scale) - 1)) && (imm >> scale) <= 4095) return (w & 0xc4c0001fu) | 0x39000000u | (uint32_t)(imm >> scale) << 10 | base << 5;
+  if (imm < 256) return (w & ~0x001ff3e0u) | (uint32_t)imm << 12 | base << 5;
+  return 0;
+}
+static long fold(uint32_t* code, long tail, const uint8_t* seen) {
+  long n = 0;
+  for (long i = 1; i + 1 < tail; i++) {
+    if (!(seen[i] & 1) || seen[i + 1] != 1) continue;
+    uint32_t a = code[i], b = code[i + 1];
+    unsigned t = a & 31;
+    if (t == 31) continue;
+    if ((a & 0xffc00000) == 0x91000000) {                          // add xT, xN, #imm
+      unsigned base = (a >> 5) & 31;
+      if (base == t || base == 31 || !unscaled0(b, t)) continue;
+      uint32_t w = with_offset(b, base, (a >> 10) & 0xfff);
+      if (w) { code[i + 1] = w; n++; }
+    } else if ((a & 0xffe00000) == 0x52800000 && i + 2 < tail && seen[i + 2] == 1) {   // mov wT, #imm ; add xT, xB, xT
+      unsigned base;
+      if ((b & 0xffe0fc1f) == (0x8b000000u | t << 16 | t)) base = (b >> 5) & 31;
+      else if ((b & 0xffe0ffff) == (0x8b000000u | t << 5 | t) ) base = (b >> 16) & 31;
+      else continue;
+      if (base == t || base == 31 || !unscaled0(code[i + 2], t)) continue;
+      uint32_t w = with_offset(code[i + 2], base, (a >> 5) & 0xffff);
+      if (w) { code[i + 2] = w; n++; }
+    }
+  }
+  return n;
+}
+
+// code: the block, n words. entries: byte offsets where it can be entered. mode: 1 loads, 2 stores, 4 short addresses (see fold).
 // seen: n bytes of scratch. Returns how many instructions were changed.
 long plain_block(uint32_t* code, long n, const uint64_t* entries, long ne, int mode, uint8_t* seen, long* stack) {
   long changed = 0, sp = 0;
   memset(seen, 0, n);
   long tail = n;
   if (n > 0 && (code[0] >> 16) == 0 && (code[0] & 3) == 0 && code[0] / 4 <= (uint64_t)n) tail = code[0] / 4;   // first word: where the tail data starts
-  #define PUSH(i) do { long _i = (i); if (_i > 0 && _i < tail && !seen[_i]) { seen[_i] = 1; stack[sp++] = _i; } } while (0)
+  // seen: 1 reached, 2 something jumps here
+  #define PUSH(i) do { long _i = (i); if (_i > 0 && _i < tail) { if (!(seen[_i] & 1)) stack[sp++] = _i; seen[_i] |= 3; } } while (0)
   PUSH(1);
   for (long k = 0; k < ne; k++) if (!(entries[k] & 3)) PUSH((long)(entries[k] / 4));
   while (sp) {
@@ -43,9 +85,10 @@ long plain_block(uint32_t* code, long n, const uint64_t* entries, long ne, int m
       } else if ((w >> 16) == 0 || (w & 0xffe0001f) == 0xd4200000) { // udf, brk
         break;
       }
-      if (next >= tail || seen[next]) break;
-      seen[next] = 1; i = next;
+      if (next >= tail || (seen[next] & 1)) break;
+      seen[next] |= 1; i = next;
     }
   }
+  if (mode & 4) changed += fold(code, tail, seen);
   return changed;
 }

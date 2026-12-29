@@ -448,7 +448,10 @@ static void* Run(void*) {
   GameScreen* C = [GameScreen new];
   C.view.backgroundColor = UIColor.blackColor;
   // 16:9 picture on top, progress text below.
-  CGFloat W = Scene ? ((UIWindowScene*)Scene).coordinateSpace.bounds.size.width : 390;
+  // The scene can come back sideways (it was last used that way from its icon) before it turns upright for a test:
+  // lay the test screen out for the upright size either way.
+  CGSize Full = Scene ? ((UIWindowScene*)Scene).coordinateSpace.bounds.size : CGSizeMake(390, 844);
+  CGFloat W = MIN(Full.width, Full.height), H = MAX(Full.width, Full.height);
   Game = [[GameView alloc] initWithFrame:CGRectMake(0, 60, W, W * 9 / 16)];
   Game.backgroundColor = UIColor.darkGrayColor;
   CAMetalLayer* Layer = (CAMetalLayer*)Game.layer;
@@ -459,7 +462,7 @@ static void* Run(void*) {
   madeira_display_set_layer(Layer);
   Game.userInteractionEnabled = winios_post_touch_down != nullptr;
   [C.view addSubview:Game];
-  CGRect Below = C.view.bounds;
+  CGRect Below = CGRectMake(0, 0, W, 0);
   Below.origin.y = 60 + W * 9 / 16;
   Below.size.height = 70;      // progress text; the touch controls are under it
   View = [[UITextView alloc] initWithFrame:Below];
@@ -471,7 +474,7 @@ static void* Run(void*) {
   View.textContainerInset = UIEdgeInsetsMake(4, 10, 4, 10);
   [C.view addSubview:View];
   Chosen = dispatch_semaphore_create(0);
-  if (!Menu) AddPad(C.view, CGRectMake(0, CGRectGetMaxY(Below) + 4, C.view.bounds.size.width, C.view.bounds.size.height - CGRectGetMaxY(Below) - 30));
+  if (!Menu) AddPad(C.view, CGRectMake(0, CGRectGetMaxY(Below) + 4, W, H - CGRectGetMaxY(Below) - 30));
   self.window.rootViewController = Root = C;
   if (Menu) {
     View.hidden = YES;      // the test's progress text

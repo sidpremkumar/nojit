@@ -39,14 +39,53 @@ def patch(code, at):
 
 def unasked(code, entries, rip):
     """Every place code can be entered asks whether the thread should pause. Where a call comes back to, the function
-    called has just asked: leave it out there. (A loop always goes through a function's start or a jump back, which ask.)"""
+    called has just asked: leave it out there. (A loop always goes through a function's start or a jump back, which ask.)
+    Both kinds of call count: to a known function (bl) and through a pointer (blr x11, after the table lookup)."""
     n = 0
     for guest, off in zip(entries[::2], entries[1::2]):
         if guest == rip or off < 4 or off + 20 > len(code): continue
         w = struct.unpack_from('<6I', code, off - 4)
-        if w[0] >> 26 == 0x25 and w[1] & 0x9f00001f == 0x1000000a and w[2] == 0xf900038a and w[3] == 0xb945338b and w[4] == 0x3400004b and w[5] == 0xd4395fc0:
+        if (w[0] >> 26 == 0x25 or w[0] == 0xd63f0160) and w[1] & 0x9f00001f == 0x1000000a and w[2] == 0xf900038a and w[3] == 0xb945338b and w[4] == 0x3400004b and w[5] == 0xd4395fc0:
             struct.pack_into('<3I', code, off + 8, NOP, NOP, NOP); n += 1
     return n
+
+# The table lookup the translator puts before every call through a pointer, then the call: 14 instructions.
+LOOKUP = (0xa94a2f8c, 0x8a06156b, 0x8b0b018c, 0xa940298b, 0xcb06014a, 0xb500004a, 0xb50000eb,
+          0xa941298b, 0xcb06014a, 0xb500004a, 0xb500006b, 0xf9455f8b, 0xf9000f86, 0xd63f0160)
+
+def direct_calls(out, index, where, pos, path, name):
+    """A call through a pointer looks the address up in a table and jumps to what it finds. Many such calls go to the same
+    function nearly every time (build/<game>/direct.json, measured on the phone with MADEIRA_SITES and build/pg-dl/sites.py).
+    Those compare the address with the usual one and call it directly: 6 instructions for 8, no table read, and the processor
+    knows where it is going before the address is even loaded. Any other address takes the lookup as before, from a copy at
+    the end of the library. The call stays at the same place, so the return lands where it did. DIRECT=0 leaves it out."""
+    if not os.path.exists(path) or os.environ.get('DIRECT') == '0':
+        return 0, pos
+    n = 0
+    for rip, off, to, *_ in json.load(open(path)).get(name, []):
+        rip, to = int(rip, 16), int(to, 16)
+        if rip not in where or to not in index or to >> 48:
+            continue
+        at = where[rip] + off - 13 * 4
+        out.seek(at)
+        if struct.unpack('<14I', out.read(56)) != LOOKUP:
+            continue
+        call, target = at + 13 * 4, index[to]
+        if abs(target - call) >= 1 << 27 or pos + 64 - at >= 1 << 27:
+            continue
+        out.seek(at)
+        out.write(struct.pack('<14I',
+            0xd280000a | (to & 0xffff) << 5, 0xf2a0000a | (to >> 16 & 0xffff) << 5, 0xf2c0000a | (to >> 32 & 0xffff) << 5,   # x10 = the usual address
+            0xcb06014a,                                              # sub x10, x10, x6
+            0xb400012a,                                              # cbz x10, the call below
+            0x14000000 | (pos - at - 20) >> 2,                       # b the copy of the lookup
+            *[0xd4200000] * 7,                                       # never reached
+            0x94000000 | (target - call) >> 2 & 0x3ffffff))          # bl the usual function
+        out.seek(pos)
+        out.write(struct.pack('<16I', *LOOKUP, 0xd4200000, 0xd4200000))   # the lookup and its call; the function returns to the place above
+        pos += 64
+        n += 1
+    return n, pos
 
 def layout(d):
     """The records of a recording as its library holds them: (place in the library, record)."""
@@ -70,12 +109,13 @@ def records(d, at=0, end=None):
 
 if sys.argv[1] == '--library':
     d = open(sys.argv[2], 'rb').read()
-    index, done, pos, patched, asked, aside = {}, set(), 0, 0, 0, []
+    index, done, pos, patched, asked, aside, where = {}, set(), 0, 0, 0, [], {}
     path = os.path.join(os.path.dirname(sys.argv[2]), '..', 'unaligned.json')
     fixes = json.load(open(path)) if os.path.exists(path) else {}
     # Plain loads and stores in place of the ordered ones the translator emits (aot/plain.c): about a tenth faster on Apple chips.
-    # PLAIN=0 keeps the code as recorded (try that first if a game misbehaves between threads), 1 only loads, 2 only stores, 3 both (default).
-    plain_mode, plained = int(os.environ.get('PLAIN', '3')), 0
+    # PLAIN=0 keeps the code as recorded (try that first if a game misbehaves between threads), 1 only loads, 2 only stores, 3 both,
+    # 7 (default) also lets a load or store name its address itself in place of waiting for the add before it.
+    plain_mode, plained = int(os.environ.get('PLAIN', '7')), 0
     if plain_mode:
         import ctypes, subprocess, tempfile
         lib = os.path.join(tempfile.gettempdir(), 'aot-plain-%d.dylib' % os.getpid())
@@ -88,6 +128,7 @@ if sys.argv[1] == '--library':
     with open(sys.argv[3] + '.code', 'wb') as out:
         for pos, (rip, _, code, size, e, _) in layout(d):
             done.add(rip)
+            where[rip] = pos
             for guest, off in zip(e[::2], e[1::2]):
                 index.setdefault(guest, pos + off)
             body = bytearray(d[code:code + size])
@@ -119,6 +160,7 @@ if sys.argv[1] == '--library':
                 pos += 12
             else:
                 patched -= 1
+        direct, pos = direct_calls(out, index, where, pos, os.path.join(os.path.dirname(sys.argv[2]), '..', 'direct.json'), os.path.basename(sys.argv[2]))
         pos, extra = faster.apply(out, index, pos)
         out.seek(pos)
         out.write(bytes(-pos % PG))
@@ -126,7 +168,7 @@ if sys.argv[1] == '--library':
         print('%s: %s' % (os.path.basename(sys.argv[2]), e))
     flat = [v for item in sorted(index.items()) for v in item]
     open(sys.argv[3] + '.index', 'wb').write(struct.pack('<%dQ' % len(flat), *flat))
-    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained))
+    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain, %d direct calls' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained, direct))
     sys.exit()
 
 folder, name = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'new'

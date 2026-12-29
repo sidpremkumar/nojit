@@ -83,6 +83,30 @@ Do not repeat these without a new reason:
 - Hand-tuned replacement loops: faster on the Mac, but one phone run was much slower
   (21.6 vs 31.1 fps), cause unknown. Possible per game; not included in this repository.
 
+- Simplifying shapes three times harder (MESH_PIXELS 8): corners 106 → 76 million a second,
+  same fps. In the hot crowd the graphics chip is not the limit: it reads "88% busy" only
+  because it lowers its own clock. The main thread is (91–94% busy on a throttled fast core).
+- Answering Windows-service requests on the asking thread (`MADEIRA_SRV_DIRECT=2`): three
+  on/off runs in the crowd gave +1.5 ± 0.65, −5.7 ± 6.9 and −1.7 ± 2.6 ms a frame. Calm-world
+  long frames 19 and 27 with it, 25 and 34 without. No crash, nothing proven; left off.
+
+### Where the main thread's time goes (hot crowd, 16 Pro Max)
+
+Measured with a 10-second processor recording (`xctrace`, Time Profiler) of the running game
+and a sampler that reads the game thread's registers:
+
+- 82% in translated code, 13.5% in Windows' own libraries, 4% in the kernel.
+- About 16% of the thread is the lookup that turns a game address into translated code at
+  indirect calls (5%), returns (10%) and jumps (1%).
+- Half of the call lookups happen at places that always go to the same address.
+  `aot/record.py` rewrites the places listed in `build/pg/direct.json` into a compare and a
+  direct call, with the old lookup kept as the fallback (`DIRECT=0` turns it off). 24 places
+  cover 92% of those samples. With it and "short addresses" (`PLAIN=7`: an address sum
+  folded into the load or store after it) one crowd run gave 33.3 fps and 124 M
+  main-thread instructions a frame, against 30.1 and 130 before. Same-build runs swing
+  43–59 M cycles a frame, so that is a hint, not a proof. No crash in eight runs.
+- Returns cannot be made cheaper in place; they need whole-function translation.
+
 ## 4. The game's own hidden settings
 
 Scan the game's program file for setting names (`strings` on the exe, then filter for the

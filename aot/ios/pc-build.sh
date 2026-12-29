@@ -103,7 +103,7 @@ stale=""; bases=""
 for r in "$O"/rec/*.rec; do
   [ -e "$r" ] || continue
   l="${r%.rec}.dylib"; bases="$bases ${r%.rec}"
-  if [ ! -e "$l" ] || [ "$r" -nt "$l" ] || [ "$O/unaligned.json" -nt "$l" ] || [ $ROOT/aot/record.py -nt "$l" ] || [ $ROOT/aot/faster.py -nt "$l" ] || [ $ROOT/aot/faster.S -nt "$l" ] || [ $ROOT/aot/link.cpp -nt "$l" ]; then stale=1; fi
+  if [ ! -e "$l" ] || [ "$r" -nt "$l" ] || [ "$O/unaligned.json" -nt "$l" ] || [ "$O/direct.json" -nt "$l" ] || [ $ROOT/aot/record.py -nt "$l" ] || [ $ROOT/aot/faster.py -nt "$l" ] || [ $ROOT/aot/faster.S -nt "$l" ] || [ $ROOT/aot/link.cpp -nt "$l" ]; then stale=1; fi
 done
 if [ -n "$stale" ]; then
   # Jumps lead from one library into another, so they are all laid out together, then joined (aot/link.cpp).

@@ -14,6 +14,14 @@ const void *dxmt_d3d9_unix_call_wow64_funcs[512], *dxmt_winemetal_unix_call_wow6
 volatile int g_madeira_srv_direct, g_madeira_srv_eco_follow, g_madeira_srv_fgetpath, g_madeira_srv_idle_us,
              g_madeira_srv_log_all, g_wineserver_should_stop;
 int winios_mouse_routing_enabled(void) { return 0; }
+/* The Windows-services thread's switches, from the launch environment. MADEIRA_SRV_DIRECT 1 or 2: listed requests are answered on
+ * the asking thread instead of being handed to the services thread and back (two thread switches saved a request). */
+#include <stdlib.h>
+__attribute__((constructor)) static void srv_switches(void) {
+  const char *v;
+  if ((v = getenv("MADEIRA_SRV_DIRECT")) && *v) g_madeira_srv_direct = atoi(v);
+  if ((v = getenv("MADEIRA_SRV_IDLE_US")) && *v) g_madeira_srv_idle_us = atoi(v);
+}
 __attribute__((weak)) double madeira_gpu_meter_busy_seconds(void) { return 0; }
 __attribute__((weak)) unsigned long long madeira_gpu_meter_cmdbufs(void) { return 0; }
 __attribute__((weak)) void madeira_gpu_meter_enable(int on) {}
