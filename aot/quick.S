@@ -219,3 +219,12 @@ _srwx:
     cbnz w11, _srwx_end
     back
 _srwx_end:
+
+// For an on/off test inside one run (QUICK_AB=1): quick.py puts this and a branch in front of every routine above. The
+// spare field at 0x2d0 of the process block is set by the runtime (MADEIRA_QUICK_AB=1, MADEIRA_AB=threads) while "off".
+.globl _gate, _gate_end
+_gate:
+    ldr x9, [x28, #0x3e0]
+    ldr x9, [x9, #0x60]
+    ldr w9, [x9, #0x2d0]
+_gate_end:

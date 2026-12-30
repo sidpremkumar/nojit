@@ -2,7 +2,7 @@
 TlsGetValue, RtlEnterCriticalSection, RtlLeaveCriticalSection, memcpy/memmove, memset, three reader-writer lock calls. Without this each call leaves the
 translated code for the system library's own ARM code and comes back through the dispatcher, which costs far more than
 the function. The native version handles the common case and jumps to the real one for the rest. Called by record.py
-for a library about to be made. QUICK=0 builds without, QUICK=tls,enter picks some."""
+for a library about to be made. QUICK=0 builds without, QUICK=tls,enter picks some, QUICK_AB=1 adds a switch for an on/off test inside one run."""
 import os, struct, subprocess, tempfile, glob, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -32,7 +32,7 @@ def routines():
         raw = subprocess.run(['xcrun', 'otool', '-X', '-t', t + '/o'], capture_output=True, text=True, check=True).stdout
     words = [int(w, 16) for line in raw.splitlines() for w in line.split()[1:]]
     at = {l.split()[2][1:]: int(l.split()[0], 16) // 4 for l in names.splitlines() if len(l.split()) == 3}
-    return {n: words[at[n]:at[n + '_end']] for n in ('tls', 'enter', 'leave', 'copy', 'fill', 'srws', 'srwr', 'srwx')}
+    return {n: words[at[n]:at[n + '_end']] for n in ('tls', 'enter', 'leave', 'copy', 'fill', 'srws', 'srwr', 'srwx', 'gate')}
 
 def apply(out, index, size, pe_dir):
     """out: the open .code file (r+b), index: guest address -> place, size: end of the code. Returns the new end and what was done."""
@@ -54,7 +54,9 @@ def apply(out, index, size, pe_dir):
             g = bases[0] + rv[name]; out.seek(index[g]); W = struct.unpack('<12I', out.read(48))
             at = next((i for i in range(11) if W[i] == MOV_RAX_RSP and W[i + 1] == ADD_X6), None)
             if at is None: continue
-            code = code or routines(); c = code[routine]; h = index[g] + 4 * at; p = size + -size % 16
+            code = code or routines(); c = code[routine]
+            if os.environ.get('QUICK_AB') == '1': c = code['gate'] + [0x35000009 | (len(c) + 1) << 5] + c      # cbnz w9, the real one
+            h = index[g] + 4 * at; p = size + -size % 16
             if p + 4 * len(c) + 8 - h >= 1 << 27: continue
             jump = lambda a, b: 0x14000000 | (b - a) >> 2 & 0x3ffffff
             out.seek(p); out.write(struct.pack('<%dI' % (len(c) + 2), *c, W[at], jump(p + 4 * len(c) + 4, h + 4)))
