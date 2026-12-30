@@ -149,7 +149,7 @@ cat > "$APP/Info.plist" <<PL
 <key>CFBundleVersion</key><string>1</string>
 <key>MinimumOSVersion</key><string>18.0</string>
 <key>LSRequiresIPhoneOS</key><true/>
-<key>GCSupportsGameMode</key><true/><key>LSSupportsGameMode</key><true/>
+$([ "${GAME_MODE:-1}" = 0 ] || echo "<key>GCSupportsGameMode</key><true/><key>LSSupportsGameMode</key><true/>")
 <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$([ -n "${SIM:-}" ] && echo iPhoneSimulator || echo iPhoneOS)</string></array>
 <key>DTPlatformName</key><string>$SDK</string>

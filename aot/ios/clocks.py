@@ -11,7 +11,7 @@ for f in sys.argv[1:]:
     turn = 'before'; T = {}      # MADEIRA_BLANK: with and without drawing, first 3 s of each turn left out
     for l in b.split('\n'):
         if '[heat]' in l: print('  ', l.strip()[:90])
-        if '[blank]' in l: turn = l.split('] ')[-1].strip(); skip = 3000
+        if '[blank]' in l: turn = re.sub(r'^\d\d:\d\d:\d\d ', '', l.split('] ')[-1].strip()); skip = 3000
         m = re.search(r'\[xp\] \S+ \S+ dt=(\d+) cpu=\d+ .*? P=(\d+) E=(\d+) run=(\d+) .*?P=([\d.]+) .*?mJ=(\d+)', l)
         if not m or turn == 'before': continue
         dt, p, e, w, g, mj = map(float, m.groups()); skip -= dt

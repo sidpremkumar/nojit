@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Which functions of the game the processor time goes to: a Time Profiler export (xctrace export, table time-profile) matched with the
+"""THREAD=<start of a thread's name> counts that thread only; it then also lists where the time outside translated code is.
+Which functions of the game the processor time goes to: a Time Profiler export (xctrace export, table time-profile) matched with the
 translated libraries. usage: hot.py game.exe recordings-folder game-log export.xml...   (log and export from the same build)"""
 import bisect, collections, glob, mmap, os, re, struct, sys
 import xml.etree.ElementTree as E
@@ -30,10 +31,14 @@ for x in xmls:
         if e.tag != 'row': continue
         t = r(e.find('thread'))
         if t is None or 'AotTest' not in t.get('fmt', ''): continue
+        if not t.get('fmt').startswith(os.environ.get('THREAD', '')): continue
         w = int(r(e.find('weight')).text) / 1e6; tot += w; bt = r(e.find('tagged-backtrace')); bt = r(bt.find('backtrace')) if bt is not None and bt.find('backtrace') is not None else bt
         fr = bt.findall('frame') if bt is not None else []
         if not fr: continue
         named += w; W[int(r(fr[0]).get('addr', '0'), 16) & ~1, t.get('fmt').split(' (')[0]] += w
+O = collections.Counter()
+for (a, t), w in W.items():
+    if not any(s <= a < s + size[k] for k, s in libs.items()): O[a >> 16] += w
 G = collections.Counter(); R = collections.defaultdict(collections.Counter); T = collections.defaultdict(collections.Counter); by = collections.defaultdict(list)
 for (a, t), w in W.items():
     for k, s in libs.items():
@@ -50,3 +55,5 @@ for k, L in by.items():
 print('%.0f ms, %.0f%% of it with an address, %.0f%% in translated code (shares below are of what has an address)' % (tot, 100 * named / tot, 100 * sum(G.values()) / tot))
 for fn, w in G.most_common(int(os.environ.get('N', 40))):
     print('%5.2f%%  %x  %-44s at %s' % (100 * w / named, fn, ' '.join('%s %.0f%%' % (k[:20], 100 * v / w) for k, v in T[fn].most_common(2)), ' '.join('%x:%.0f%%' % (k, 100 * v / w) for k, v in R[fn].most_common(3))))
+if os.environ.get('THREAD'):
+    print('outside translated code, by 64 KB of address:'); [print('%5.2f%%  %x' % (100 * w / named, a << 16)) for a, w in O.most_common(14)]

@@ -10,6 +10,9 @@ scenery and wandering creatures all move the number. Plan every measurement arou
 
 Follow the `safe-device-testing` skill for every phone command.
 
+Before trying anything, read `games/<id>/TRIED.md`: it lists every experiment for that game in time order, with how it
+went. After every experiment, add a row to it, also when it gave nothing.
+
 ## Rules
 
 1. Start only on a cool phone. iOS slows the fast cores from about 3.9 to 1.3 GHz when hot.

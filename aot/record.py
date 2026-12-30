@@ -49,6 +49,18 @@ def unasked(code, entries, rip):
             struct.pack_into('<3I', code, off + 8, NOP, NOP, NOP); n += 1
     return n
 
+def unmarked(code, entries, rip):
+    """EXPERIMENT (MARK=0), not safe to ship as is: every place code can be entered first writes down which block it is
+    (adr x10, header ; str x10, [x28]) so that a fault can be traced back to the x64 address. Leave it out everywhere but
+    at the block's own start, to measure what it costs."""
+    n = 0
+    for guest, off in zip(entries[::2], entries[1::2]):
+        if guest == rip or off + 8 > len(code) or off & 3: continue
+        w = struct.unpack_from('<2I', code, off)
+        if w[0] & 0x9f00001f == 0x1000000a and w[1] == 0xf900038a:
+            struct.pack_into('<2I', code, off, NOP, NOP); n += 1
+    return n
+
 # The table lookup the translator puts before every call through a pointer, then the call: 14 instructions.
 LOOKUP = (0xa94a2f8c, 0x8a06156b, 0x8b0b018c, 0xa940298b, 0xcb06014a, 0xb500004a, 0xb50000eb,
           0xa941298b, 0xcb06014a, 0xb500004a, 0xb500006b, 0xf9455f8b, 0xf9000f86, 0xd63f0160)
@@ -110,6 +122,7 @@ def records(d, at=0, end=None):
 if sys.argv[1] == '--library':
     d = open(sys.argv[2], 'rb').read()
     index, done, pos, patched, asked, aside, where = {}, set(), 0, 0, 0, [], {}
+    unmarks = 0
     path = os.path.join(os.path.dirname(sys.argv[2]), '..', 'unaligned.json')
     fixes = json.load(open(path)) if os.path.exists(path) else {}
     # Plain loads and stores in place of the ordered ones the translator emits (aot/plain.c): about a tenth faster on Apple chips.
@@ -141,6 +154,8 @@ if sys.argv[1] == '--library':
                 asked += unasked(body, e, rip)
             if plain_mode:
                 plained += plain(body, e)
+            if os.environ.get('MARK') == '0':
+                unmarks += unmarked(body, e, rip)
             out.write(body + bytes(-size % 16))
         pos = out.tell()
     try:
@@ -168,7 +183,7 @@ if sys.argv[1] == '--library':
         print('%s: %s' % (os.path.basename(sys.argv[2]), e))
     flat = [v for item in sorted(index.items()) for v in item]
     open(sys.argv[3] + '.index', 'wb').write(struct.pack('<%dQ' % len(flat), *flat))
-    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain, %d direct calls' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained, direct))
+    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain, %d direct calls, %d markers left out' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained, direct, unmarks))
     sys.exit()
 
 folder, name = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'new'

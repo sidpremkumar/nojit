@@ -336,6 +336,7 @@ static void* Run(void*) {
   // of the time; as a time-critical thread it stays there (recorded: 75 % -> 100 %). The helpers of long jobs stay on the slow cores.
   if (sizeof GAME_THREAD_QOS > 1) setenv("MADEIRA_THREAD_QOS", GAME_THREAD_QOS, 0);
   setenv("DXMT_LOG_LEVEL", "info", 1);
+  setenv("DXMT_CENSUS_THROTTLE", "1", 0);     // memory counts once every 10 s, not several times a second (they were half the log)
   setenv("MADEIRA_NO_GL", "1", 1);
   setenv("MADEIRA_CA_BUNDLE", [Bundle stringByAppendingPathComponent:@"cacert.pem"].UTF8String, 1);
   // The emulator's cache resizing reads the clock through an x64 entry it cannot run without JIT.

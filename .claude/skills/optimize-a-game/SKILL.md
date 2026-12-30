@@ -10,6 +10,9 @@ frames) and come from `docs/how-we-did-it.md`. They show the size of each effect
 a promise for another game. Measure with the `measure-performance` skill; follow
 `safe-device-testing` on the phone.
 
+Before trying anything, read `games/<id>/TRIED.md`: it lists every experiment for that game in time order, with how it
+went. After every experiment, add a row to it, also when it gave nothing.
+
 ## 1. Find the limit first
 
 Do not start by rewriting translated code. The first guess here was "translated code is
