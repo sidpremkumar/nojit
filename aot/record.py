@@ -100,13 +100,21 @@ def direct_calls(out, index, where, pos, path, name):
     return n, pos
 
 def layout(d):
-    """The records of a recording as its library holds them: (place in the library, record)."""
-    done, pos = set(), 0
+    """The records of a recording as its library holds them: (place in the library, record).
+    HOT=file (one block address in hex per line, aot/ios/hotscan.py prints such a list from a run with MADEIRA_HOTSCAN=1)
+    puts those blocks first, next to each other in address order, so the code that runs every frame shares pages."""
+    done, pos, recs = set(), 0, []
     for r in records(d):
         if r[0] not in done:
             done.add(r[0])
-            yield pos, r
-            pos += r[3] + -r[3] % 16
+            recs.append(r)
+    hot = os.environ.get('HOT')
+    if hot and os.path.exists(hot):
+        hot = {int(l.split()[0], 16) for l in open(hot) if l.strip()}
+        recs = sorted((r for r in recs if r[0] in hot), key=lambda r: r[0]) + [r for r in recs if r[0] not in hot]
+    for r in recs:
+        yield pos, r
+        pos += r[3] + -r[3] % 16
 
 def records(d, at=0, end=None):
     end = len(d) if end is None else min(end, len(d))
