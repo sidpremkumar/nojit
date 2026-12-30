@@ -297,3 +297,7 @@ when	test	world	settings	fps	slowest 5% fps	memory MB	slowed by iOS
 2026-12-30 12:38	wn	normal	Low 	28.3	21.4	3839	0
 2026-12-30 12:45	wnp	normal	Low 	31.4	27.2	3854	0
 2026-12-30 12:51	wnfg	normal	Low 	30.3	25.4	3847	0
+2026-12-30 13:26	hs1	busy	Low 	36.6	30.9	3923	1
+2026-12-30 13:44	sp1	busy	Low 	35.6	31.9	3886	0
+2026-12-30 13:56	sp2	busy	Low 	34.0	29.5	3953	2
+2026-12-30 14:06	sp2c	busy	Low 	17.0	14.7	3901	0

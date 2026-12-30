@@ -99,6 +99,33 @@ def direct_calls(out, index, where, pos, path, name):
         n += 1
     return n, pos
 
+YIELD = struct.pack('<I', 0xd503203f)
+SPIN_ROOM = 64
+def spins(d, code, size):
+    """Where a block spins: the places of its `yield`, which is what the translator makes of x86 `pause`. With SPIN=1 each
+    of them gives the core to another thread that wants it (swtch_pri) in place of spinning on: a game's spin loops assume
+    more cores than threads, and on a phone the thread they wait for is often the one without a core. Empty unless SPIN=1."""
+    out = []
+    if os.environ.get('SPIN') != '1':
+        return out
+    at = d.find(YIELD, code, code + size)
+    while at >= 0:
+        if not (at - code) & 3:
+            out.append(at - code)
+        at = d.find(YIELD, at + 1, code + size)
+    return out
+
+def spin_island(body, where, room):
+    """Code for the room after a block: save what the call changes, swtch_pri(0), restore, jump back behind the yield at `where`."""
+    out = b''
+    for n, at in enumerate(where):
+        here = len(body) + -len(body) % 16 + n * SPIN_ROOM
+        struct.pack_into('<I', body, at, 0x14000000 | (here - at) >> 2)
+        isl = [0xa9bd07e0, 0xa90147f0, 0xd53b4211, 0xf90013f1, 0xd2800000, 0x92800750, 0xd4001001, 0xf94013f1, 0xd51b4211, 0xa94147f0, 0xa8c307e0]
+        isl.append(0x14000000 | (at + 4 - (here + 4 * len(isl))) >> 2 & 0x3ffffff)
+        out += struct.pack('<%dI' % len(isl), *isl) + bytes(SPIN_ROOM - 4 * len(isl))
+    return out
+
 def layout(d):
     """The records of a recording as its library holds them: (place in the library, record).
     HOT=file (one block address in hex per line, aot/ios/hotscan.py prints such a list from a run with MADEIRA_HOTSCAN=1)
@@ -114,7 +141,7 @@ def layout(d):
         recs = sorted((r for r in recs if r[0] in hot), key=lambda r: r[0]) + [r for r in recs if r[0] not in hot]
     for r in recs:
         yield pos, r
-        pos += r[3] + -r[3] % 16
+        pos += r[3] + -r[3] % 16 + SPIN_ROOM * len(spins(d, r[2], r[3]))
 
 def records(d, at=0, end=None):
     end = len(d) if end is None else min(end, len(d))
@@ -130,7 +157,7 @@ def records(d, at=0, end=None):
 if sys.argv[1] == '--library':
     d = open(sys.argv[2], 'rb').read()
     index, done, pos, patched, asked, aside, where = {}, set(), 0, 0, 0, [], {}
-    unmarks = 0
+    unmarks = spun = 0
     path = os.path.join(os.path.dirname(sys.argv[2]), '..', 'unaligned.json')
     fixes = json.load(open(path)) if os.path.exists(path) else {}
     # Plain loads and stores in place of the ordered ones the translator emits (aot/plain.c): about a tenth faster on Apple chips.
@@ -164,7 +191,10 @@ if sys.argv[1] == '--library':
                 plained += plain(body, e)
             if os.environ.get('MARK') == '0':
                 unmarks += unmarked(body, e, rip)
-            out.write(body + bytes(-size % 16))
+            sp = spins(d, code, size)
+            tail = spin_island(body, sp, SPIN_ROOM) if sp else b''
+            spun += len(sp)
+            out.write(body + bytes(-size % 16) + tail)
         pos = out.tell()
     try:
         import faster   # optional hand-tuned loops for one game; not part of the public repo
@@ -191,7 +221,7 @@ if sys.argv[1] == '--library':
         print('%s: %s' % (os.path.basename(sys.argv[2]), e))
     flat = [v for item in sorted(index.items()) for v in item]
     open(sys.argv[3] + '.index', 'wb').write(struct.pack('<%dQ' % len(flat), *flat))
-    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain, %d direct calls, %d markers left out' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained, direct, unmarks))
+    print('%s: %d blocks, %d addresses, %d MB, %d unaligned sites, %d pause checks left out, %d made plain, %d direct calls, %d markers left out, %d spin waits that give up the core' % (os.path.basename(sys.argv[2]), len(done), len(index), pos >> 20, patched, asked, plained, direct, unmarks, spun))
     sys.exit()
 
 folder, name = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'new'
