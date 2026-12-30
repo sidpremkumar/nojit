@@ -215,6 +215,9 @@ if sys.argv[1] == '--library':
                 patched -= 1
         direct, pos = direct_calls(out, index, where, pos, os.path.join(os.path.dirname(sys.argv[2]), '..', 'direct.json'), os.path.basename(sys.argv[2]))
         pos, extra = faster.apply(out, index, pos)
+        import quick
+        pos, more = quick.apply(out, index, pos, os.path.join(os.path.dirname(sys.argv[2]), '..', 'pe'))
+        extra = (extra or []) + more
         out.seek(pos)
         out.write(bytes(-pos % PG))
     for e in extra:

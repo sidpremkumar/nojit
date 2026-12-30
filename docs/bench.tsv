@@ -304,3 +304,5 @@ when	test	world	settings	fps	slowest 5% fps	memory MB	slowed by iOS
 2026-12-30 14:40	lpu	busy	Low 	20.5	17.1	3966	1
 2026-12-30 14:51	lp30	busy	Low 	23.0	19.1	3927	1
 2026-12-30 15:15	lpn	normal	Low 	28.8	24.7	3867	1
+2026-12-30 16:14	qk1	busy	Low 	22.7	18.8	3944	1
+2026-12-30 16:26	qk2	busy	Low 	22.3	19.4	3933	2
