@@ -1,5 +1,5 @@
 """Puts short native versions (quick.S) in front of a few Windows functions that games call millions of times a second:
-TlsGetValue, RtlEnterCriticalSection, RtlLeaveCriticalSection, memcpy/memmove, memset. Without this each call leaves the
+TlsGetValue, RtlEnterCriticalSection, RtlLeaveCriticalSection, memcpy/memmove, memset, three reader-writer lock calls. Without this each call leaves the
 translated code for the system library's own ARM code and comes back through the dispatcher, which costs far more than
 the function. The native version handles the common case and jumps to the real one for the rest. Called by record.py
 for a library about to be made. QUICK=0 builds without, QUICK=tls,enter picks some."""
@@ -8,7 +8,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # library: {export: routine}
 WANT = {'kernelbase.dll': {'TlsGetValue': 'tls'},
-        'ntdll.dll': {'RtlEnterCriticalSection': 'enter', 'RtlLeaveCriticalSection': 'leave'},
+        'ntdll.dll': {'RtlEnterCriticalSection': 'enter', 'RtlLeaveCriticalSection': 'leave', 'RtlAcquireSRWLockShared': 'srws',
+                      'RtlReleaseSRWLockShared': 'srwr', 'RtlAcquireSRWLockExclusive': 'srwx'},
         'ucrtbase.dll': {'memcpy': 'copy', 'memmove': 'copy', 'memset': 'fill'},
         'vcruntime140.dll': {'memcpy': 'copy', 'memmove': 'copy', 'memset': 'fill'}}
 MOV_RAX_RSP, ADD_X6 = 0xaa1703e8, 0x91008106      # how the entry of a system function starts once translated
@@ -31,7 +32,7 @@ def routines():
         raw = subprocess.run(['xcrun', 'otool', '-X', '-t', t + '/o'], capture_output=True, text=True, check=True).stdout
     words = [int(w, 16) for line in raw.splitlines() for w in line.split()[1:]]
     at = {l.split()[2][1:]: int(l.split()[0], 16) // 4 for l in names.splitlines() if len(l.split()) == 3}
-    return {n: words[at[n]:at[n + '_end']] for n in ('tls', 'enter', 'leave', 'copy', 'fill')}
+    return {n: words[at[n]:at[n + '_end']] for n in ('tls', 'enter', 'leave', 'copy', 'fill', 'srws', 'srwr', 'srwx')}
 
 def apply(out, index, size, pe_dir):
     """out: the open .code file (r+b), index: guest address -> place, size: end of the code. Returns the new end and what was done."""

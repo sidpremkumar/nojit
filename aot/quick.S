@@ -178,3 +178,44 @@ _fill:
     stp x9, x9, [x11, #-16]
     back
 _fill_end:
+
+// Reader-writer locks (wine/dlls/ntdll/sync.c): one 32-bit word, low half = exclusive waiters * 2 + (held exclusive),
+// high half = owners. Only the cases with nobody to wake and nobody to wait for; a failed swap goes to the real one.
+.globl _srws, _srws_end          // RtlAcquireSRWLockShared(lock): no exclusive holder or waiter
+_srws:
+    ldr w9, [x0]
+    tst w9, #0xffff
+    b.ne _srws_end
+    add w10, w9, #0x10, lsl #12
+    mov w11, w9
+    casal w11, w10, [x0]
+    cmp w11, w9
+    b.ne _srws_end
+    back
+_srws_end:
+
+.globl _srwr, _srwr_end          // RtlReleaseSRWLockShared(lock): held shared, no exclusive waiter
+_srwr:
+    ldr w9, [x0]
+    tst w9, #0xffff
+    b.ne _srwr_end
+    lsr w10, w9, #16
+    cbz w10, _srwr_end
+    sub w10, w9, #0x10, lsl #12
+    mov w11, w9
+    casal w11, w10, [x0]
+    cmp w11, w9
+    b.ne _srwr_end
+    back
+_srwr_end:
+
+.globl _srwx, _srwx_end          // RtlAcquireSRWLockExclusive(lock): completely free
+_srwx:
+    ldr w9, [x0]
+    cbnz w9, _srwx_end
+    mov w10, #0x10001
+    mov w11, #0
+    casal w11, w10, [x0]
+    cbnz w11, _srwx_end
+    back
+_srwx_end:
