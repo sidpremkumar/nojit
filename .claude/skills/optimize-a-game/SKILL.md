@@ -162,6 +162,15 @@ phone with only the app's heat screen open draws 0.68 W):
   all land at 5.6–6.7 W with fewer fps than plain default: no mix was worth it.
 - The power governor (`MADEIRA_POWER_GOV_MW=900`) changed nothing: 6.3 W.
 
+In a normal world (not the crowd) cool mode already gives about 31 fps at 4.1 W on the
+16 Pro Max, phone cool. In cool mode the frame rate follows the total instructions per
+frame over all threads (iOS hands out about 2.9 of the 4 low-power cores), so game
+settings that cut work count directly: Pal animation every 3rd frame took the crowd from
+417 to 347 million instructions and 17.7 to 20.1 fps. Things that did nothing in cool
+mode: Game Mode off, helper threads at a lower class, hot code packed together
+(`HOT=` in `aot/record.py`), leaving out block markers (`MARK=0`, halves the clock iOS
+gives; reason unknown).
+
 So for hours of cool play the path is a "cool mode" on the low-power cores, where every
 bit less processor work per frame is more fps, plus in-between frames. Xcode's Power
 Profiler gives empty tables while the phone is on a cable: do not spend time on it.

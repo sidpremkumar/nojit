@@ -290,3 +290,10 @@ when	test	world	settings	fps	slowest 5% fps	memory MB	slowed by iOS
 2026-12-30 11:13	hs1	busy	Low 	29.2	26.1	4232	1
 2026-12-30 11:29	hotu	busy	Low 	37.8	32.5	3900	4
 2026-12-30 11:41	hotut	busy	Low 	17.7	15.1	3885	0
+2026-12-30 12:10	cbase	busy	Low 	16.5	14.4	3869	1
+2026-12-30 12:16	cpals	busy	Low 	17.8	15.0	3894	0
+2026-12-30 12:23	cpar	busy	Low 	17.7	14.3	3913	0
+2026-12-30 12:30	cboth	busy	Low 	16.4	13.8	3896	0
+2026-12-30 12:38	wn	normal	Low 	28.3	21.4	3839	0
+2026-12-30 12:45	wnp	normal	Low 	31.4	27.2	3854	0
+2026-12-30 12:51	wnfg	normal	Low 	30.3	25.4	3847	0
