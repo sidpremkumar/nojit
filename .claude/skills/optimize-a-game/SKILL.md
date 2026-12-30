@@ -78,7 +78,7 @@ Do not repeat these without a new reason:
 - Raising the priority of busy helper threads (32.8 vs 32.8 ms over 18 pairs).
 - Skipping hidden shapes (0.7 ms at best) or drawing them in simplest form (0.01 ms).
 - Thinning leaves. Unreal's general "fewer animation updates" switch.
-- Capping at 30 fps to stay cool: steadier, but heated just as fast.
+- Capping at 30, 20 or 15 fps to stay cool: steadier, but heated just as fast (see 6).
 - Leaner translated code: 22% smaller, not faster in the crowd (inside the noise).
   Smaller code is not automatically faster code.
 - A faster game clock (`aot/tsc.py`): −15% processor time in the capped calm world,
@@ -145,9 +145,26 @@ frame (`perframe.py`) and read the `[heat]` lines.
 A long rest does not buy much. After 25 minutes of rest, the crowd ran at 44–49 fps for
 about 40 seconds, then iOS said "hot" and it settled near 29. The whole phone draws 6–9 W
 in play (`build/pg-dl/power.sh` style: `idevicediagnostics ioregentry AppleSmartBattery`,
-key `SystemLoad`, in mW); the processor is only about 1.5–2.3 W of that, and once hot the
-graphics chip sits near 88% busy. So less graphics work is worth more than faster code
-for long sessions. Charging was not the cause (battery full, not charging).
+key `SystemLoad`, in mW). Charging was not the cause (battery full, not charging).
+
+What makes the heat (16 Pro Max, crowd, standing still, night of 29–30 Dec 2026; the
+phone with only the app's heat screen open draws 0.68 W):
+
+- **The two fast cores, whenever they are used at all.** Cap 30: 6.4–6.5 W, hot. Cap 20:
+  6.1 W. Cap 15: 5.7–5.9 W, still hot. A lower cap does not help: the fast cores just
+  burst at 3.8–4.0 GHz for a shorter part of each frame.
+- **Not the graphics chip.** With drawing switched off inside a run (`MADEIRA_BLANK`) at
+  cap 30: 5.7 W, against 5.8 W with drawing on (chip 5% against 90% busy). "88% busy" is
+  the chip running at a low clock, not the chip working hard. Lower resolution or lighter
+  effects will not cool the phone.
+- **Everything on the four low-power cores** (`MADEIRA_THREAD_QOS='*=utility'`): 3.1–3.7 W
+  and iOS says "cool", but only 14–17 fps. Mixes (main thread fast, rest slow, and so on)
+  all land at 5.6–6.7 W with fewer fps than plain default: no mix was worth it.
+- The power governor (`MADEIRA_POWER_GOV_MW=900`) changed nothing: 6.3 W.
+
+So for hours of cool play the path is a "cool mode" on the low-power cores, where every
+bit less processor work per frame is more fps, plus in-between frames. Xcode's Power
+Profiler gives empty tables while the phone is on a cable: do not spend time on it.
 
 ## 7. First-visit stutters
 

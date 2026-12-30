@@ -190,8 +190,12 @@ stretch of the run, so its fps can differ from the number in the result.
 | Low-power cores only, uncapped | 3.7 W, 16.8 fps, cool (bench row `h1` 17.3) | Cool but slow | `*=utility` |
 | Same, with lighter settings (shadows off, view distance 0.6, less foliage, no grass) | 3.6 W, 16.4 fps. One run, interrupted by the Mac sleeping (bench row `h2` 29.6, slowest 5%: 14.0) | Lighter settings did not help | game settings |
 | Xcode "Power Profiler" over the cable | Records nothing while the phone charges. Bench rows `pp1` to `pp4` (29.6 to 29.9) are likely these runs | Dead end | Xcode |
-| App built without iOS Game Mode | Result pending (30 Dec) | Inconclusive so far | `GAME_MODE=0` build switch in `aot/ios/pc-build.sh` |
-| Build that leaves out the per-entry block marker | Result pending (30 Dec). Not safe to ship as is: the marker is what traces a fault back to the game address | Inconclusive so far | `MARK=0`, `unmarked()` in `aot/record.py` |
+| App built without iOS Game Mode (16 Pro Max, crowd, standing, framegen off) | Cap 30: 6.38 W, 29.9 fps (with Game Mode: 6.42 W). Cap 15: 6.06 W, 15.0 fps (with: 5.65–5.85 W). No cap: 6.40 W, 39.6 fps, hot. All on low-power cores: 3.50 W, 15.8 fps, cool (with: 3.70 W, 16.8 fps). One run each | Did nothing: Game Mode is not what heats the phone | `GAME_MODE=0` build switch in `aot/ios/pc-build.sh`; runs n30, n15, nu, nut |
+| Low-power cores plus in-between frames, no Game Mode | 3.77 W, cool, 15.3 real fps (same as without in-between frames: 15.8). Not looked at by eye yet | Cool, but the real frame rate is too low to feel good | run nfg |
+| Build that leaves out the per-entry block marker (24 million markers gone; 16 Pro Max, crowd, standing, no Game Mode) | No cap: 35.0 fps against 39.6 without it (both hot, one run each). Low-power cores only, three runs, one on a rested cool phone: 6.4–8.8 fps, 2.2–2.5 W, against 15.8 and 16.1 fps, 3.5–3.8 W on the normal build. With the marker gone iOS ran the low-power cores at 0.9 GHz instead of 2.4; why is not known | Worse. Dropped; not worth building the safe version | `MARK=0`, `unmarked()` in `aot/record.py`; runs mu, mut, mut2, mut3 against nu, nut, nut3 |
+| Looked at who is busy in the cool (low-power cores) run | At about 16 fps no thread is maxed out: main thread busy 66% of the time, the four low-power cores about 40% idle. Frame about 78 ms with the main thread working 50–55 ms of it. Server round trips per frame double (136 against 68 on fast cores) | Finding. Something makes the main thread wait; next step is a counter for what | `build/pg-dl/xpt.py`, `[hitch]` and `[xp-api]` lines of run nut |
+| Counter for what the main thread waits on (`[gt-wait]` lines), cool mode and fast mode | Cool mode: locks, handle waits and yields together are only about 60 ms per second. But about 5 threads want to run while iOS gives them about 2.9 of the 4 low-power cores (`run` against `cpu` in the `[xp]` lines), so the main thread queues for a core. Plain cool runs today: 15.8, 16.1, 17.0, 18.0, 19.6 fps at 3.3–3.8 W | Finding. The wait is for a core, not for a lock | `IOS_GTW` in `wine/dlls/ntdll/unix/sync.c` (recompile `obj/sync.o` the way `build/ntdll-unix/build.sh` does; `game.sh` only links it); runs gwut, gwu |
+| Cool mode with helper threads below the main thread | Background workers at the lowest class: 19.7 fps, 3.02 W (main thread on a core 81% of the time, up from 66–68%). Foreground workers too: 17.7 fps, 3.76 W. Plain cool run right after: 18.0 fps, 3.46 W. One run each, all cool | Did nothing clear: inside the 16–20 fps spread of plain runs. The main thread's own work (about 40 ms a frame on a low-power core) caps cool mode near 25 fps | `MADEIRA_THREAD_QOS='Background*=background;*=utility'`; runs bgw, fgw, ut2 |
 
 ## Game Mode history
 
@@ -204,7 +208,7 @@ So it is in one place:
 2. **27 Dec, 14:22.** Row `gamemode-qos`: 26.8 fps, Game Mode on plus helper threads on the slower cores.
 3. The write-up lists "telling iOS the app is a game" under ideas that gave nothing. The keys were left in. Every
    run since 27 Dec 14:15 has had Game Mode on.
-4. **30 Dec. Switched OFF for a heat test** with the new `GAME_MODE=0` build switch. Result pending.
+4. **30 Dec. Switched OFF for a heat test** with the new `GAME_MODE=0` build switch. Same watts, same heat, same fps as with it on (6.38 against 6.42 W at cap 30). Did nothing either way.
 
 ## Known dead ends
 
@@ -229,7 +233,7 @@ So it is in one place:
 - Answering Windows-service requests on the asking thread: nothing proven, and no faster file opens.
 - Cloth physics off, bouncy parts off, fancy lighting off: about +1 fps each alone, but they do not add up.
 - Xcode's Power Profiler over the cable: records nothing while the phone charges.
-- Telling iOS the app is a game (Game Mode on): no gain in its one run. Turning it off for heat: pending.
+- Telling iOS the app is a game (Game Mode on): no gain in its one run. Turning it off for heat (30 Dec): no change in watts or heat.
 - Running `pc-build.sh` directly, or the Mac comparison program without the guard.
 
 ## Not tried yet
