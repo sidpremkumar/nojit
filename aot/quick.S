@@ -89,7 +89,7 @@ _leave:
     back
 _leave_end:
 
-.globl _copy, _copy_end          // memcpy/memmove(dst, src, n) up to 1024 bytes
+.globl _copy, _copy_end          // memcpy/memmove(dst, src, n), forward copies
 _copy:
     cmp x2, #16
     b.hi 7f
@@ -122,9 +122,7 @@ _copy:
     add x9, x0, x2
     sturb w12, [x9, #-1]
 10: back
-7:  cmp x2, #1024
-    b.hi _copy_end
-    sub x9, x0, x1
+7:  sub x9, x0, x1
     cmp x9, x2
     b.lo _copy_end               // dst inside the source: backwards copy, the real one does it
     mov x8, x0
@@ -132,19 +130,34 @@ _copy:
     ldp x4, x5, [x10, #-16]      // the last 16 bytes, read before anything is written
     add x11, x0, x2
     mov x10, x0
+    cmp x2, #64
+    b.lo 19f
+17: ldp x9, x12, [x1]
+    ldp x3, x6, [x1, #16]
+    stp x9, x12, [x10]
+    stp x3, x6, [x10, #16]
+    ldp x9, x12, [x1, #32]
+    ldp x3, x6, [x1, #48]
+    stp x9, x12, [x10, #32]
+    stp x3, x6, [x10, #48]
+    add x1, x1, #64
+    add x10, x10, #64
+    sub x2, x2, #64
+    cmp x2, #64
+    b.hs 17b
+19: cmp x2, #16
+    b.ls 18f
 11: ldp x9, x12, [x1], #16
     stp x9, x12, [x10], #16
     sub x2, x2, #16
     cmp x2, #16
     b.hi 11b
-    stp x4, x5, [x11, #-16]
+18: stp x4, x5, [x11, #-16]
     back
 _copy_end:
 
-.globl _fill, _fill_end          // memset(dst, byte, n) up to 1024 bytes
+.globl _fill, _fill_end          // memset(dst, byte, n)
 _fill:
-    cmp x2, #1024
-    b.hi _fill_end
     mov x8, x0
     and x9, x1, #0xff
     mov x10, #0x0101010101010101
@@ -171,11 +184,23 @@ _fill:
 15: back
 12: add x11, x0, x2
     mov x10, x0
+    cmp x2, #64
+    b.lo 21f
+20: stp x9, x9, [x10]
+    stp x9, x9, [x10, #16]
+    stp x9, x9, [x10, #32]
+    stp x9, x9, [x10, #48]
+    add x10, x10, #64
+    sub x2, x2, #64
+    cmp x2, #64
+    b.hs 20b
+21: cmp x2, #16
+    b.ls 22f
 16: stp x9, x9, [x10], #16
     sub x2, x2, #16
     cmp x2, #16
     b.hi 16b
-    stp x9, x9, [x11, #-16]
+22: stp x9, x9, [x11, #-16]
     back
 _fill_end:
 
@@ -219,6 +244,25 @@ _srwx:
     cbnz w11, _srwx_end
     back
 _srwx_end:
+
+// SwitchToThread(): a thread that yields in a loop asks the system every time, which costs far more than the wait it wants.
+// Seven calls of eight wait a moment here; the eighth goes to the real one, which also keeps its rule that puts a thread
+// to sleep after a long run of yields. The count is in a spare field of the thread block (UserReserved[0]).
+.globl _swt, _swt_end
+_swt:
+    ldr x9, [x28, #0x3e0]
+    ldr w10, [x9, #0xe8]
+    add w10, w10, #1
+    str w10, [x9, #0xe8]
+    tst w10, #7
+    b.eq _swt_end
+    mov w10, #24
+23: isb
+    subs w10, w10, #1
+    b.ne 23b
+    mov x8, #1
+    back
+_swt_end:
 
 // For an on/off test inside one run (QUICK_AB=1): quick.py puts this and a branch in front of every routine above. The
 // spare field at 0x2d0 of the process block is set by the runtime (MADEIRA_QUICK_AB=1, MADEIRA_AB=threads) while "off".
