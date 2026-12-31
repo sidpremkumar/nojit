@@ -225,6 +225,7 @@ stretch of the run, so its fps can differ from the number in the result.
 | Frame deadlines: the presenting thread, then also the main game thread, join a work interval (the kind audio apps use) and tell iOS each picture is due in 33 ms. Capped 30 | iOS accepts all of it. Normal world: fast cores 3.2 to 3.5 GHz, 1.43 and 1.53 W processor, phone 5.8 and 6.4 W. Crowd: 1.67 W, 6.4 W. Same as without. Joining every thread: the game does not start | Nothing. With the wish test above: no hint an app can give makes iOS run the fast cores slower. Only Low Power Mode (the user's switch) does, and possibly the sustained-execution permission (untested, needs the developer account) | `MADEIRA_WG=33`, `MADEIRA_WG_ALL=1` (server_ios.c, thread_ios.c); runs w1, w4, w5 |
 | Low-power spin wait made the default | 2% in the crowd, no harm in three runs | Kept, on by default (`SPIN=0` for none) | `aot/record.py` |
 | 30 minutes standing in a normal world, fast mode, uncapped, 16 Pro Max on the cable, started cool | Minute 5: 53.6 fps, 1.38 W processor. 10: 48.6. 15: 42.5. 20: 39.7. 25: 39.3. 30: 39.0 fps at 0.72 W processor, phone about 5.0 W, iOS says hot | It settles: about 39 fps holds once hot (iOS cuts processor power by half and stops there). First long-session number | run long1 |
+| The same 30 minutes in the crowd | Minute 5: 40.7 fps, 1.44 W processor. 10: 34.1. 15: 31.9. 20: 32.4. 25: 30.7. 30: 30.1 fps at 1.01 W, phone about 5.3 W, hot | Holds about 30 fps in the worst place after half an hour; still drifting down slowly | run long2 |
 
 ## Game Mode history
 
