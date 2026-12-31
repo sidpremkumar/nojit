@@ -321,3 +321,6 @@ when	test	world	settings	fps	slowest 5% fps	memory MB	slowed by iOS
 2026-12-30 23:29	gt1	busy	Low 	34.6	31.1	4235	1
 2026-12-30 23:45	bn1	busy	Low 	37.9	33.1	3881	2
 2026-12-30 23:59	bn2	busy	Low 	36.1	30.2	3886	4
+2026-12-31 00:16	wf1	busy	Low 	35.7	31.7	3898	6
+2026-12-31 00:31	wf2	normal	Low 	49.8	44.4	3860	2
+2026-12-31 00:45	wf3	busy	Low 	9.3	7.0	4181	0
