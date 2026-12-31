@@ -226,6 +226,7 @@ stretch of the run, so its fps can differ from the number in the result.
 | Low-power spin wait made the default | 2% in the crowd, no harm in three runs | Kept, on by default (`SPIN=0` for none) | `aot/record.py` |
 | 30 minutes standing in a normal world, fast mode, uncapped, 16 Pro Max on the cable, started cool | Minute 5: 53.6 fps, 1.38 W processor. 10: 48.6. 15: 42.5. 20: 39.7. 25: 39.3. 30: 39.0 fps at 0.72 W processor, phone about 5.0 W, iOS says hot | It settles: about 39 fps holds once hot (iOS cuts processor power by half and stops there). First long-session number | run long1 |
 | The same 30 minutes in the crowd | Minute 5: 40.7 fps, 1.44 W processor. 10: 34.1. 15: 31.9. 20: 32.4. 25: 30.7. 30: 30.1 fps at 1.01 W, phone about 5.3 W, hot | Holds about 30 fps in the worst place after half an hour; still drifting down slowly | run long2 |
+| Measured how wasteful the translated game code is, before starting a smarter translator (Mac only, no phone run): the 18,279 blocks of the crowd scan `hot4.txt`, weighted by how often each ran, compared with the game's original instructions | About 3.9 phone instructions per game instruction. Game code is 72% of busy time, system libraries 27%. The plain work inside functions is translated well (about 1.8 for 1 in the functions read by hand). The waste sits at calls and returns: about 25–30 instructions for a call and its return. Share of game instructions (static count): address lookups at returns and pointer calls 9.8%, block marker 5.1%, pause check 4.5%, flag work before returns 1.8%, 3-instruction address constants 11.6%. The translator's own return shortcut is switched off on iOS by Madeira, but switching it on would save about 1 instruction per call, not more | Finding. A smarter translator can remove at most about 15% of game instructions (marker, pause check at function starts, dead flag work, shorter constants), which is about 5–10% of frame time. Not a big jump. No valid proof yet that removing cheap instructions speeds frames: needs an on/off test with two copies of the hot code | scratch scripts `mix.py`, `pat.py`, `side.py` (not in the repository); `FEXCore/Source/Interface/Core/JIT/BranchOps.cpp`, `Arm64Emitter.h` in the vendor tree |
 
 ## Game Mode history
 
@@ -268,7 +269,8 @@ So it is in one place:
 
 ## Not tried yet
 
-- Whole-function translation, so returns need no lookup (10% of the main thread). `aot/translate.cpp` is an early start.
+- Whole-function translation, so returns need no lookup (10% of the main thread). `aot/translate.cpp` is an early start. Measured 31 Dec: every safe scheme still checks the return address, so the saving is small.
+- An on/off test with two copies of the hot code, to prove whether removing markers, pause checks and dead flag work speeds frames.
 - Moving the autosave's file calls off the main thread (one 70–100 ms frame every 30 s).
 - Faster folder listings (about 3 ms each).
 - The cause of the drops when entering new areas, and of the slow bag.
