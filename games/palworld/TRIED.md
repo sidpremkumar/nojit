@@ -212,6 +212,7 @@ stretch of the run, so its fps can differ from the number in the result.
 | Cheaper yield: seven of eight SwitchToThread calls pause briefly in place, the eighth goes to the system; on/off test, 30 pairs, three runs (crowd, crowd, normal world) | Frame time -1.9% +- 3.4, -0.5% +- 1.1, +0.2% +- 0.7; instructions +0.8%, -0.4%, +0.3%. All 'not certain' | Does nothing. Left in `aot/quick.S` as `swt`, not built unless `QUICK` names it | runs sw1, sw2, sw3 |
 | Copy and fill native for any size (was up to 1 KB), 64 bytes a turn | In the same build; not measured on its own. No crash in three runs | Kept | `aot/quick.S` |
 | Game setting `TaskGraph.UseDynamicPrioritization=0` (workers stop changing their priority for every task), crowd, fast mode | Priority calls fell from about 440,000 to about 20,000 in a run, yields from about 10,000 to 1,300 a second. Frame rate 32.2 fps against 41.1 without, but that run was on a hot phone and the other on a warm one, so no verdict yet | Open: the calls are gone, the effect on speed needs clean runs | run sw2 against sw1 |
+| The same setting, four crowd runs with 10-minute rests (off, normal, normal, off), fast mode | Off: 39.9 and 38.5 fps, 324 and 350 million instructions, 37.6 and 40.1 mJ a frame. Normal: 40.4 and 38.3 fps, 313 and 331 million, 36.8 and 39.1 mJ. iOS said hot at every start | Does nothing for speed or energy, though it removes the calls. Not made a default | runs dp1–dp4 |
 
 ## Game Mode history
 
