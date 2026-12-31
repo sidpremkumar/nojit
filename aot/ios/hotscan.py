@@ -29,7 +29,7 @@ for k, lst in by.items():
         rip, z, c = struct.unpack_from('<3Q', m, p); p += 24 + 16 * c + ((z + 7) & ~7)
         if rip and rip not in done:
             done.add(rip); ps.append(pos); rs.append(rip); pos += z + -z % 16
-            if os.environ.get('SPIN') == '1':            # room record.py leaves after a block for each spin wait
+            if os.environ.get('SPIN') in ('1', 'wfe', 'wfe-ab'):            # room record.py leaves after a block for each spin wait
                 code = p - ((z + 7) & ~7); at = m.find(b'\x3f\x20\x03\xd5', code, code + z)
                 while at >= 0:
                     if not (at - code) & 3: pos += 64

@@ -104,9 +104,10 @@ SPIN_ROOM = 64
 def spins(d, code, size):
     """Where a block spins: the places of its `yield`, which is what the translator makes of x86 `pause`. With SPIN=1 each
     of them gives the core to another thread that wants it (swtch_pri) in place of spinning on: a game's spin loops assume
-    more cores than threads, and on a phone the thread they wait for is often the one without a core. Empty unless SPIN=1."""
+    more cores than threads, and on a phone the thread they wait for is often the one without a core. Empty unless SPIN=1.
+    SPIN=wfe makes each a low-power wait instead (SPIN=wfe-ab: behind the switch of an on/off test)."""
     out = []
-    if os.environ.get('SPIN') != '1':
+    if os.environ.get('SPIN') not in ('1', 'wfe', 'wfe-ab'):
         return out
     at = d.find(YIELD, code, code + size)
     while at >= 0:
@@ -122,6 +123,10 @@ def spin_island(body, where, room):
         here = len(body) + -len(body) % 16 + n * SPIN_ROOM
         struct.pack_into('<I', body, at, 0x14000000 | (here - at) >> 2)
         isl = [0xa9bd07e0, 0xa90147f0, 0xd53b4211, 0xf90013f1, 0xd2800000, 0x92800750, 0xd4001001, 0xf94013f1, 0xd51b4211, 0xa94147f0, 0xa8c307e0]
+        if os.environ.get('SPIN') == 'wfe':       # wait in low power (wfe comes back after about a microsecond at most) in place of spinning
+            isl = [0xd503205f]
+        if os.environ.get('SPIN') == 'wfe-ab':    # the same behind the switch of an on/off test (aot/quick.S, gate): off = yield as before
+            isl = [0xa9bf47f0, 0xf941f390, 0xf9403210, 0xb942d210, 0x35000070, 0xd503205f, 0x14000002, 0xd503203f, 0xa8c147f0]
         isl.append(0x14000000 | (at + 4 - (here + 4 * len(isl))) >> 2 & 0x3ffffff)
         out += struct.pack('<%dI' % len(isl), *isl) + bytes(SPIN_ROOM - 4 * len(isl))
     return out

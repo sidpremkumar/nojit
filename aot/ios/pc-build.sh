@@ -163,10 +163,10 @@ $([ "${GAME_MODE:-1}" = 0 ] || echo "<key>GCSupportsGameMode</key><true/><key>LS
 PL
 if [ -n "${SIM:-}" ]; then codesign -f -s - "$APP"; else
 cp "$PROFILE" "$APP/embedded.mobileprovision"
-# The memory permissions, when the profile grants them.
+# The memory permissions and sustained execution (a steady performance level in place of bursts, iOS 17+), when the profile grants them.
 GRANTED=$(security cms -D -i "$PROFILE" | python3 -I -c 'import sys,plistlib
 e = plistlib.loads(sys.stdin.buffer.read())["Entitlements"]
-for k in ("com.apple.developer.kernel.increased-memory-limit", "com.apple.developer.kernel.extended-virtual-addressing"):
+for k in ("com.apple.developer.kernel.increased-memory-limit", "com.apple.developer.kernel.extended-virtual-addressing", "com.apple.developer.sustained-execution"):
     if e.get(k): print("<key>%s</key><true/>" % k)')
 cat > "$O/entitlements.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
